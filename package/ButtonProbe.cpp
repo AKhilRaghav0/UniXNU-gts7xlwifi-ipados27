@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // alioth (Redmi K40, SM8250-AC) power and volume buttons. Boot argument alioth-bt=<n>:
-//   1  read-only: map the SPMI arbiter and record its version, APID count and the two APIDs
-//   2  mode 1, then read the three key levels once and report the pressed mask
-//   3  mode 1, then the real path: arm the peripheral interrupts and feed the HID device
+//   1, 3  the real path: arm the peripheral interrupts and feed the HID device (the default on iPadOS 27)
+//   2     no arming, no interrupt: the levels are polled and reported
 //
 // The three keys, from this board's own device tree (uefi-alioth/Resources/DTBs/alioth.dts):
 //   power      PM8150 PON, SPMI SID 0, peripheral 0x800, interrupt 0 "kpdpwr"
@@ -277,7 +276,9 @@ void buttonsThread(void *, wait_result_t) {
             if (sink) {sink(gSinkContext, mask); native_buttons_stats[2] = native_buttons_stats[2] + 1;}
         }
         // gts7xlwifi: an interrupt wakes it at once; the 50 ms timeout keeps the keys working without one.
-        assert_wait_timeout((event_t)&gEvents, THREAD_UNINT, 50, NSEC_PER_MSEC);
+        // Once an interrupt has come with a key, the timeout is only a safety net, and no key held means nothing to miss for long.
+        const unsigned wait = native_buttons_stats[0] == 3 && native_buttons_stats[1] > 0 && !mask ? 500 : 50;
+        assert_wait_timeout((event_t)&gEvents, THREAD_UNINT, wait, NSEC_PER_MSEC);
         if (gEvents != seen) clear_wait(current_thread(), THREAD_AWAKENED);
         else thread_block(THREAD_CONTINUE_NULL);
         seen = gEvents;
@@ -291,8 +292,13 @@ extern "C" void native_buttons_set_sink(void (*sink)(void *, uint32_t), void *co
 }
 
 extern "C" void alioth_buttons_probe(void) {
+#if T970_IPADOS27
+    unsigned mode = 1;   // the menu's line is full: on unless alioth-bt=0 (the emulator, which has no PMIC arbiter)
+#else
     unsigned mode = 0;
-    if (!PE_parse_boot_argn("alioth-bt", &mode, sizeof mode) || !mode || mode > 3 || native_buttons_stats[0]) return;
+#endif
+    (void)PE_parse_boot_argn("alioth-bt", &mode, sizeof mode);
+    if (!mode || mode > 3 || native_buttons_stats[0]) return;
     gMode = mode;
     native_buttons_stats[0] = 1;
     thread_t thread = nullptr;

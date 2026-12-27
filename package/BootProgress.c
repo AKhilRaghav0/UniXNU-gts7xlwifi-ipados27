@@ -160,7 +160,7 @@ extern void sheng_cpufreq_poll(void) __attribute__((weak_import));
 extern char boot_process_rows[10][120] __attribute__((weak_import));
 extern unsigned boot_ui_trace_role_rows(unsigned,char [][120],unsigned,unsigned) __attribute__((weak_import));
 extern char native_touch_rows[4][120] __attribute__((weak_import));
-extern char native_cpufreq_row[120] __attribute__((weak_import));
+extern char native_cpufreq_row[200] __attribute__((weak_import));
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
 /* The publisher's own state. Without these a zero report count cannot be told apart from a
  * publisher that never started, a class-size mismatch, or a device with no event driver
@@ -184,6 +184,7 @@ extern struct gpu_open_record native_adreno_open_log[8] __attribute__((weak_impo
 extern struct gpu_client_record native_adreno_client_log[8] __attribute__((weak_import));
 extern struct gpu_client_text native_adreno_client_text[4] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_open_log_count __attribute__((weak_import));
+extern const char *native_adreno_report_line(unsigned i) __attribute__((weak_import));
 // Processes that read MetalPluginName, i.e. that ran the original Metal discovery, with a count
 // each. That says which of the render server, PosterBoard, iconservicesagent and
 // WidgetRenderer actually asked for a device.
@@ -285,6 +286,42 @@ extern volatile uint64_t native_gop_gpu_offers __attribute__((weak_import));
 extern volatile uint64_t native_gop_gpu_completions __attribute__((weak_import));
 extern volatile uint64_t native_gop_gpu_failures __attribute__((weak_import));
 extern volatile uint64_t native_gop_gpu_abandoned __attribute__((weak_import));
+extern volatile uint32_t native_t970_fault_dump[3][64] __attribute__((weak_import));
+extern volatile uint32_t native_t970_fault_dumps __attribute__((weak_import));
+extern volatile int32_t t970_battery[28] __attribute__((weak_import));
+extern volatile uint32_t t970_wifi_stats[16] __attribute__((weak_import));
+static void t970_usb_words(const char *name, unsigned number, const volatile uint32_t *w, unsigned count) {
+  char line[200];
+  int n = snprintf(line, sizeof line, "GPUFAULT %u %s", number, name);
+  for (unsigned i = 0; i < count && n > 0 && (size_t)n < sizeof line - 1; ++i) n += snprintf(line + n, sizeof line - (size_t)n, " %x", w[i]);
+  if (n > 0 && (size_t)n < sizeof line - 1) n += snprintf(line + n, sizeof line - (size_t)n, "\n");
+  if (n > 0) qcom_usb_debug_write(line, (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1);
+}
+// The GPU faults NativeAdrenoSubmit's noteFault kept (layout there), again every 15 s so a late listener still gets them, then battery and Wi-Fi.
+static void t970_usb_report(void) {
+  if (!&qcom_usb_debug_write) return;
+  for (unsigned i = 0; &native_t970_fault_dumps && &native_t970_fault_dump && i < 3; ++i) {
+    const volatile uint32_t *d = native_t970_fault_dump[i];
+    if (!d[0]) continue;
+    t970_usb_words("state", d[0], &d[1], 14);
+    t970_usb_words("maps", d[0], &d[15], 7);
+    t970_usb_words("ib1", d[0], &d[22], 17);
+    t970_usb_words("ib2", d[0], &d[39], 17);
+    t970_usb_words("at", d[0], &d[56], 8);
+  }
+  char line[144];
+  if (&t970_battery && t970_battery[0]) {
+    const volatile int32_t *b = t970_battery;
+    int n = snprintf(line, sizeof line, "T970BATT st %d soc %d.%d%% %dmV %dmA temp %d fl %x fail %d\n", (int)b[0], (int)b[1] / 10, (int)b[1] % 10,
+                     (int)b[2], (int)b[3], (int)b[4], (unsigned)b[5], (int)b[10]);
+    if (n > 0) qcom_usb_debug_write(line, (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1);
+  }
+  if (&t970_wifi_stats && t970_wifi_stats[0]) {
+    const volatile uint32_t *w = t970_wifi_stats;
+    int n = snprintf(line, sizeof line, "T970WIFI st %d ep %x cls %x ltssm %x/%x\n", (int)w[0], w[13], w[14], w[10], w[11]);
+    if (n > 0) qcom_usb_debug_write(line, (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1);
+  }
+}
 static void gpu_client_report(void) {
   static uint32_t lastOpens, lastCloses, lastFail;
   uint32_t closes = 0, fail = &native_adreno_mount_fail ? native_adreno_mount_fail[3] : 0;
@@ -337,6 +374,12 @@ static void gpu_client_report(void) {
     const struct gpu_client_text *r = &native_adreno_client_text[i];
     if (!r->name[0]) continue;
     n = snprintf(line, sizeof line, "GPUCLIENT %s %s\n", r->name, r->text);
+    if (n > 0 && &qcom_usb_debug_write) qcom_usb_debug_write(line, (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1);
+  }
+  for (unsigned i = 0; &native_adreno_report_line && i < 2; ++i) {
+    const char *text = native_adreno_report_line(i);
+    if (!text || !text[0]) continue;
+    n = snprintf(line, sizeof line, "GPUSERVER %u %.63s\n", i, text);
     if (n > 0 && &qcom_usb_debug_write) qcom_usb_debug_write(line, (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1);
   }
   for (unsigned m = 1; &native_adreno_method_stats && m < 20; ++m) {
@@ -952,7 +995,57 @@ void boot_progress_persist(const char *text, uint32_t color) {
   persistent_note[i]=0;
   persistent_note_color=color;
 }
+// Set once "Data mount returned" is seen, while text is still the caller's own string: the tail of
+// boot_progress_stage compares against a stamped copy, and the kernel has no strstr.
+static int bp_settle_armed;
 void boot_progress_stage(const char *text) {
+  if (!bp_settle_armed && text && !strcmp(text, "Data mount returned")) bp_settle_armed = 1;
+  // t970-stall=<seconds>: hold the boot at the "load_init_program enter" marker, once, before launchd
+  // mounts anything. This board resets about 200 ms after the UFS root publishes, which is also the
+  // earliest the boot log can write, so every measurement so far has been squeezed into that window and
+  // could not separate "a timer resets this board" from "something the boot does resets this board".
+  // Stalling here answers that directly: the log writer is already running and keeps counting rounds, so
+  // an idle kernel that still dies on schedule means a timer, and one that survives means the boot's own
+  // work is the trigger. The sleep is deliberately outside take(): holding the panel lock would stop the
+  // very rounds this is meant to count. The nested call records the marker and cannot recurse again.
+  // t970-stall2=<seconds>: the same hold, but at the "Data mount returned" marker. The boot now clears
+  // both manifest hashes and both mounts and then resets inside 20 ms, before the next statement's
+  // marker, with nothing synchronous in between and no marker dropped. So the reset is asynchronous and
+  // the open question is whether the Data mount's own aftermath lands on us or the work after it does.
+  // Idling here separates the two: dying while idle blames the mount, surviving blames what follows.
+  {
+    extern void IOSleep(unsigned);
+    static int stall2_done;
+    if (!stall2_done && text && !strcmp(text, "Data mount returned")) {
+      uint32_t stall = 0;
+      stall2_done = 1;
+      if (PE_parse_boot_argn("t970-stall2", &stall, sizeof stall) && stall && stall <= 120) {
+        boot_progress_stage("t970 stall2 enter");
+        for (uint32_t i = 0; i < stall * 10u; ++i) IOSleep(100);
+        // The board dies within 20 ms of this loop exiting, at every stall length tried (3, 20, 30 s),
+        // so the marker below was always lost before the writer's next round could persist it. Sleep
+        // after recording it: if "returned" reaches the log, leaving the loop is survivable and the
+        // killer is the code after this function; if it never does, the resume itself is fatal.
+        boot_progress_stage("t970 stall2 returned");
+        IOSleep(500);
+        boot_progress_stage("t970 stall2 settled");
+        IOSleep(500);
+      }
+    }
+  }
+  {
+    extern void IOSleep(unsigned);
+    static int stall_done;
+    if (!stall_done && text && !strcmp(text, "load_init_program enter")) {
+      uint32_t stall = 0;
+      stall_done = 1;
+      if (PE_parse_boot_argn("t970-stall", &stall, sizeof stall) && stall && stall <= 120) {
+        boot_progress_stage("t970 stall enter");
+        for (uint32_t i = 0; i < stall * 10u; ++i) IOSleep(100);
+        boot_progress_stage("t970 stall returned");
+      }
+    }
+  }
   if (!enabled || !take()) return;
   unsigned now=seconds();
   char stamped[BP_COLS], name[32]={0};
@@ -964,6 +1057,26 @@ void boot_progress_stage(const char *text) {
   bp_stage(&state,text,now);
   if (!started && !state.frozen) draw(now);
   release();
+  // t970-stage-settle=<ms>: sleep after recording, so the UFS log writer (BootLog.c) gets a round in
+  // before the boot moves on. Without it the board's reset outruns the writer and the last marker is
+  // lost, which is why the stall's own "returned" marker never appeared until a sleep was added after
+  // it. With this, the last marker in the log is the last one actually reached.
+  //
+  // It arms only once "Data mount returned" has been recorded, and never before. Sleeping on every
+  // marker from the start of boot added the delay hundreds of times over and left the board sitting on
+  // a bare green bar, never reaching the diagnostic page: early boot runs this long before a sleep here
+  // is either cheap or safe. Everything still unexplained is after that marker, so arming there costs
+  // nothing. After release(), so the panel lock is never held across the sleep, and never from an
+  // interrupt.
+  {
+    extern void IOSleep(unsigned);
+    static int settle_ms = -1;
+    if (settle_ms < 0) {
+      uint32_t v = 0;
+      settle_ms = (PE_parse_boot_argn("t970-stage-settle", &v, sizeof v) && v <= 2000) ? (int)v : 0;
+    }
+    if (bp_settle_armed && settle_ms > 0 && !ml_at_interrupt_context()) IOSleep((unsigned)settle_ms);
+  }
 }
 void boot_progress_process_stage(int pid,const char *name,const char *text) {
   if(!enabled || !take())return;
@@ -1325,7 +1438,7 @@ extern volatile uint64_t native_legacy_copy_max __attribute__((weak_import));
 extern volatile uint64_t native_legacy_copy_sum __attribute__((weak_import));
 extern volatile uint64_t native_legacy_copy_bytes_last __attribute__((weak_import));
 extern volatile uint64_t native_legacy_copy_bytes_sum __attribute__((weak_import));
-extern char native_cpufreq_row[120] __attribute__((weak_import));
+extern char native_cpufreq_row[200] __attribute__((weak_import));
 extern char native_wi_log[4][100] __attribute__((weak_import));
 extern volatile unsigned native_wi_count __attribute__((weak_import));
 extern volatile uint64_t armcpu_timer_interrupts __attribute__((weak_import));
@@ -1628,6 +1741,7 @@ static void ufs_time_report(unsigned now) {
       if (m > 0) qcom_usb_debug_write(gpu, (size_t)m < sizeof(gpu) ? (size_t)m : sizeof(gpu) - 1);
     }
     gpuRowsSentAt = now;
+    t970_usb_report();
     gpu_client_report();
     if (&native_gpu_addon3_stage) {
       char wall[96];
@@ -1716,6 +1830,7 @@ static void touch_time_report(unsigned now) {
       if (m > 0) qcom_usb_debug_write(gpu, (size_t)m < sizeof(gpu) ? (size_t)m : sizeof(gpu) - 1);
     }
     gpuRowsSentAt = now;
+    t970_usb_report();
     gpu_client_report();
     if (&native_gpu_addon3_stage) {
       char wall[96];
@@ -1812,6 +1927,7 @@ static void gpu_rows_report(unsigned now) {
     if (m > 0) qcom_usb_debug_write(gpu, (size_t)m < sizeof(gpu) ? (size_t)m : sizeof(gpu) - 1);
   }
   sentAt = now;
+  t970_usb_report();
   gpu_client_report();
   if (&native_gpu_addon3_stage) {
     char wall[96];

@@ -4,7 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 #ifndef QUD_SCREENSHOT_MAX_BYTES
-#define QUD_SCREENSHOT_MAX_BYTES (16u * 1024u * 1024u)
+/* iPadOS 27 stage 1 has no display: larger frames are refused. Stage 2 has to allocate this buffer. */
+#define QUD_SCREENSHOT_MAX_BYTES 4096u
 #endif
 #define QUD_SCREENSHOT_CHUNK 192u
 #define QUD_SCREENSHOT_MAX_DIMENSION 4096u

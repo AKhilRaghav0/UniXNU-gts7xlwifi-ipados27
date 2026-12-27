@@ -1,0 +1,172 @@
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -47,6 +47,13 @@
+ #include <DriverKit/OSAction.h>
+ #include <sys/proc.h>
+ #include <pexpert/pexpert.h>
++#include <sys/systm.h>
++#if defined(__arm64__)
++extern "C" {
++#include <arm/thread.h>
++}
++#include <mach/arm/thread_status.h>
++#endif
+ #include <sys/kauth.h>
+ #include <sys/codesign.h>
+ #include <sys/code_signing.h>
+@@ -2729,6 +2736,71 @@
+ 	return internal_io_service_match_property_table(service, matching, matchingCnt, matches);
+ }
+ 
++/* Apollo renderer discovery observation, xnu-12377.121.6. No payload,
++ * matching policy, registry contents or service lifetime is changed. */
++extern "C" void bootlog_stage(const char *);
++static unsigned
++apollo_render_match_trace(OSDictionary *dict, const char *operation)
++{
++	int enabled = 0;
++	if (!PE_parse_boot_argn("apollo-render-trace", &enabled, sizeof(enabled)) || enabled != 1) return 0;
++	char name[17] = {};
++	proc_selfname(name, sizeof(name));
++	if (strcmp(name, "backboardd") && strcmp(name, "SpringBoard")) return 0;
++	const char *label = "<other>";
++	const char *matchKeys[] = {"IOProviderClass", "IOClass", "IONameMatch"};
++	for (unsigned i = 0; i < 3; ++i) {
++		OSString *value = OSDynamicCast(OSString, dict->getObject(matchKeys[i]));
++		if (value) { label = value->getCStringNoCopy(); break; }
++	}
++	uint64_t key = 1469598103934665603ULL ^ (uint32_t)proc_selfpid();
++	for (unsigned i = 0; i < 64 && label[i]; ++i) key = (key ^ (unsigned char)label[i]) * 1099511628211ULL;
++	key = (key ^ (unsigned char)operation[0]) * 1099511628211ULL;
++	if (!key) key = 1;
++	static uint64_t seenHashes[128];
++	static unsigned occurrences[128];
++	unsigned occurrence = 0;
++	for (unsigned i = 0; i < 128; ++i) {
++		unsigned slot = (unsigned)(key + i) & 127;
++		uint64_t expected = 0;
++		if (__atomic_compare_exchange_n(&seenHashes[slot], &expected, key, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED) || expected == key) {
++			occurrence = __atomic_add_fetch(&occurrences[slot], 1, __ATOMIC_RELAXED); break;
++		}
++	}
++	if (occurrence > 4 && (occurrence & (occurrence - 1))) return 0;
++	static unsigned reports;
++	unsigned index = __atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED);
++	if (index >= 256) return 0;
++	const char *keys[] = {"IOProviderClass", "IOClass", "IONameMatch"};
++	for (unsigned i = 0; i < 3; ++i) {
++		OSString *value = OSDynamicCast(OSString, dict->getObject(keys[i]));
++		if (!value) continue;
++		char line[192];
++		snprintf(line, sizeof(line), "Apollo render match: id=%u %s[%d] op=%s %s=%.64s",
++		    index + 1, name, proc_selfpid(), operation, keys[i], value->getCStringNoCopy());
++		bootlog_stage(line);
++	}
++	if (!strcmp(operation, "iterator")) {
++		// Independent lookup; never consume or reset the caller's iterator.
++		IOService *first = IOService::copyMatchingService(dict);
++		char line[160];
++		snprintf(line, sizeof(line), "Apollo render match: id=%u sampled probe=%s occurrence=%u", index + 1,
++		    first ? first->getMetaClass()->getClassName() : "absent", occurrence);
++		bootlog_stage(line);
++		if (first) first->release();
++	}
++	return index + 1;
++}
++static void
++apollo_render_match_result(unsigned token, OSObject *service)
++{
++	if (!token) return;
++	char line[160];
++	snprintf(line, sizeof(line), "Apollo render match: id=%u result=%s", token,
++	    service ? service->getMetaClass()->getClassName() : "absent");
++	bootlog_stage(line);
++}
++
+ static kern_return_t
+ internal_io_service_get_matching_services(
+ 	mach_port_t main_port,
+@@ -2749,6 +2821,7 @@
+ 
+ 	if ((dict = OSDynamicCast( OSDictionary, obj))) {
+ 		IOTaskRegistryCompatibilityMatching(current_task(), dict);
++		apollo_render_match_trace(dict, "iterator");
+ 		*existing = IOUserIterator::withIterator(IOService::getMatchingServices( dict ));
+ 		kr = kIOReturnSuccess;
+ 	} else {
+@@ -2832,7 +2905,9 @@
+ 
+ 	if ((dict = OSDynamicCast( OSDictionary, obj))) {
+ 		IOTaskRegistryCompatibilityMatching(current_task(), dict);
++		unsigned apolloToken = apollo_render_match_trace(dict, "one");
+ 		*service = IOService::copyMatchingService( dict );
++		apollo_render_match_result(apolloToken, *service);
+ 		kr = *service ? kIOReturnSuccess : kIOReturnNotFound;
+ 	} else {
+ 		kr = kIOReturnBadArgument;
+@@ -2962,6 +3037,7 @@
+ 			continue;
+ 		}
+ 
++		apollo_render_match_trace(dict, "notification");
+ 		notify = IOService::addMatchingNotification( sym, dict,
+ 		    &userNotify->_handler, userNotify );
+ 		if (notify) {
+@@ -6636,6 +6712,36 @@
+  * The exact provider class scopes the trace; no client payload is recorded.
+  * Enter/dispatch/return distinguish IPC-lock waits from original dispatch.
+  */
++/* Snapshot only the current caller's saved registers and up to eight
++ * monotonic, aligned userspace frames. copyin failures stop the walk. */
++static void
++apollo_render_caller(uint32_t selector)
++{
++#if defined(__arm64__)
++	if (selector != 82 && selector != 6 && selector != 15) return;
++	int enabled = 0;
++	if (!PE_parse_boot_argn("apollo-render-trace", &enabled, sizeof(enabled)) || enabled != 1) return;
++	static unsigned seen[101];
++	if (__atomic_fetch_add(&seen[selector], 1, __ATOMIC_RELAXED)) return;
++	arm_saved_state_t *state = find_user_regs(current_thread());
++	if (!state) return;
++	char line[160];
++	uint64_t fp = get_saved_state_fp(state);
++	snprintf(line, sizeof(line), "Apollo render caller: selector=%u pc=0x%llx lr=0x%llx",
++	    selector, (unsigned long long)get_saved_state_pc(state), (unsigned long long)get_saved_state_lr(state));
++	bootlog_stage(line);
++	for (unsigned i = 0; i < 8; ++i) {
++		uint64_t words[2];
++		if ((fp & 15) || fp < 4096 || fp > 0x0000fffffffffff0ULL || copyin(fp, words, sizeof(words))) break;
++		snprintf(line, sizeof(line), "Apollo render caller: selector=%u frame=%u lr=0x%llx",
++		    selector, i, (unsigned long long)words[1]);
++		bootlog_stage(line);
++		if (words[0] <= fp || words[0] - fp > 1024 * 1024) break;
++		fp = words[0];
++	}
++#endif
++}
++
+ static unsigned
+ apollo_display_method_begin(IOUserClient *client, uint32_t selector)
+ {
+@@ -6645,13 +6751,18 @@
+ 	    !PE_parse_boot_argn("apollo-display-trace", &enabled, sizeof(enabled)) || enabled != 1) {
+ 		return 0;
+ 	}
++	apollo_render_caller(selector);
++	static unsigned calls[101];
++	unsigned occurrence = selector < 101 ? __atomic_add_fetch(&calls[selector], 1, __ATOMIC_RELAXED) : 0;
++	// Preserve later distinct requests: first four, then powers of two.
++	if (occurrence > 4 && (occurrence & (occurrence - 1))) return 0;
+ 	static unsigned reports;
+ 	unsigned index = __atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED);
+ 	if (index >= 256) return 0;
+ 	char line[192], name[17] = {};
+ 	proc_selfname(name, sizeof(name));
+-	snprintf(line, sizeof(line), "Apollo display method: id=%u enter %s[%d] class=%s selector=%u",
+-	    index + 1, name, proc_selfpid(), client->getMetaClass()->getClassName(), selector);
++	snprintf(line, sizeof(line), "Apollo display method: id=%u enter %s[%d] class=%s selector=%u occurrence=%u",
++	    index + 1, name, proc_selfpid(), client->getMetaClass()->getClassName(), selector, occurrence);
+ 	bootlog_stage(line);
+ 	return index + 1;
+ }

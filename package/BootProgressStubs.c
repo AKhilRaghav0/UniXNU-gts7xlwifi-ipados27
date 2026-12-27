@@ -133,11 +133,11 @@ __attribute__((weak)) uint32_t native_wifi_text_n;
 // Array and function types the regex above cannot express, found by the linker rather than by
 // parsing: enabling CONFIG_XNU_BOOT_PROGRESS turned them into undefined symbols and the link
 // named them. Same rule as the scalars, a zero-filled definition the progress code only reads.
-__attribute__((weak)) char native_wifi_note[128][112];
+__attribute__((weak)) char native_wifi_note[32][112];
 __attribute__((weak)) volatile uint32_t native_wifi_pmic[472];
 __attribute__((weak)) volatile uint32_t native_wifi_pon[12];
 __attribute__((weak)) volatile uint32_t native_wifi_stats[29];
-__attribute__((weak)) char native_wifi_text[512][112];
+__attribute__((weak)) char native_wifi_text[64][112];
 __attribute__((weak)) struct { uint32_t stage, scans, frames, beacons, bss_seen; int last_err; } nw_wifi_stats;
 __attribute__((weak)) volatile uint64_t nw_wifi_where[4];
 __attribute__((weak)) volatile uint32_t t970_wifi_stack[16];
@@ -189,6 +189,7 @@ __attribute__((weak)) uint8_t native_adreno_client_log[8][44];
 __attribute__((weak)) uint32_t native_adreno_open_log_count;
 __attribute__((weak)) uint32_t native_adreno_client_stats[5][6];
 __attribute__((weak)) uint8_t native_adreno_client_text[4][84];
+__attribute__((weak)) const char *native_adreno_report_line(unsigned i) { (void)i; return 0; }
 __attribute__((weak)) uint64_t native_adreno_coherence[8];
 __attribute__((weak)) uint64_t native_adreno_coherent_skips[4];
 __attribute__((weak)) uint64_t native_adreno_export_stats[4];
@@ -209,6 +210,8 @@ __attribute__((weak)) uint32_t native_t970_bo_budget[6];
 __attribute__((weak)) uint32_t native_adreno_client_bytes[5][2];
 __attribute__((weak)) uint32_t native_adreno_bo_memory[8];
 __attribute__((weak)) uint64_t native_adreno_ring_log[4][4 + 112];
+__attribute__((weak)) uint32_t native_t970_fault_dump[3][64];
+__attribute__((weak)) uint32_t native_t970_fault_dumps;
 __attribute__((weak)) uint64_t native_adreno_stall[24];
 __attribute__((weak)) uint64_t native_adreno_stall_mem[59];
 __attribute__((weak)) uint64_t native_adreno_submit_ibs[4];
@@ -342,3 +345,104 @@ __attribute__((weak)) void qcom_usb_debug_get_status(void *status)
 // gts7xlwifi direct scanout rows (BootLog.c [direct]); the real ones live in GopFramebuffer and ShengUfs.
 __attribute__((weak)) uint32_t native_t970_direct[11];
 __attribute__((weak)) uint32_t native_t970_swapfmt[5];
+
+// ---------------------------------------------------------------------------
+// FIRST-PASS BOOTSTRAP STUBS (added here, not by rui12366B)
+//
+// A fresh tree has no previous kernel, so build-platform-power.py and
+// build-gop-legacy-display.py cannot bind their bridges and archive no-op or
+// nothing at all. rui's own build-platform-power.py docstring describes that
+// pattern ("Without one, as on a new tree, it archives a no-op sheng_pmgr_run
+// so the kernel links; the next kernel build then has the reference"), but its
+// FirstPassStub.c covers only sheng_pmgr_run. These are the other names a
+// genuinely first pass leaves undefined, and the static kernel link is a hard
+// error for every one of them: patched kern_shutdown.o calls
+// t970_shutdown_failsafe, and libAdreno740.a / libQcomDwc3.a /
+// libQcomXnuUsbDebug.a / libLinkStubs.a call the rest.
+//
+// Every one is __attribute__((weak)), so as soon as the real definition exists
+// - ShengPlatformPower.cpp for the shutdown failsafe, T970FtsTouch.cpp for the
+// RPMh writer, the display archive for the surface and handoff accessors,
+// libBootProgress.a for the log exporters - the strong definition wins and
+// these disappear. They are therefore safe to leave in place for later passes.
+//
+// All thirteen link as plain C names (the linker reported "_name", unmangled),
+// so a C definition satisfies them even where the caller's prototype differs.
+// ---------------------------------------------------------------------------
+
+__attribute__((weak)) volatile int32_t t970_muic[8];
+
+__attribute__((weak)) void t970_shutdown_failsafe(int howto) { (void) howto; }
+__attribute__((weak)) void t970_rpmh_lock(void) { }
+__attribute__((weak)) void t970_rpmh_unlock(void) { }
+
+// -100 is this board's own "no t970_rpmh_write" result (package/T970Haptics.cpp),
+// which is exactly the truth while the real writer is not linked.
+__attribute__((weak)) int t970_rpmh_write(const char *name, uint32_t word, uint32_t value)
+{
+	(void) name; (void) word; (void) value;
+	return -100;
+}
+
+__attribute__((weak)) int boot_log_export_put(uint32_t generation, uint32_t total, uint32_t offset,
+                                              const void *data, uint32_t size)
+{
+	(void) generation; (void) total; (void) offset; (void) data; (void) size;
+	return 0;
+}
+
+__attribute__((weak)) int boot_progress_persist(const char *text, uint32_t color)
+{
+	(void) text; (void) color;
+	return 0;
+}
+
+__attribute__((weak)) int boot_reset_bootloader(char *text, unsigned cap)
+{
+	(void) text; (void) cap;
+	return 0;
+}
+
+// kIOReturnSuccess is 0; a null descriptor reads as "no handoff memory".
+__attribute__((weak)) int native_gop_handoff_call(uint32_t op, void *task, const void *in,
+                                                   unsigned long inSize, void *out, unsigned long outSize)
+{
+	(void) op; (void) task; (void) in; (void) inSize; (void) out; (void) outSize;
+	return 0;
+}
+
+__attribute__((weak)) void *native_gop_handoff_memory(void) { return 0; }
+
+__attribute__((weak)) unsigned long long native_legacy_surface_allocation(void *surface)
+{
+	(void) surface; return 0;
+}
+
+__attribute__((weak)) unsigned long long native_legacy_surface_height(void *surface)
+{
+	(void) surface; return 0;
+}
+
+__attribute__((weak)) unsigned long long native_legacy_surface_stride_raw(void *surface)
+{
+	(void) surface; return 0;
+}
+
+// package/T970Bluetooth.cpp is moved aside (it needs UniXNU/QcaBluetooth, which
+// this UniXNU pin does not carry - the same gap as Ath12kWifi). The display
+// recipe skips its whole Bluetooth block when kits/*/T970Bluetooth.cpp is
+// absent, which leaves these five BootLog.c weak_imports unresolved. Bluetooth
+// is off by default on this board anyway (t970-bt=<bits>).
+__attribute__((weak)) volatile int32_t  t970_bt[32];
+__attribute__((weak)) volatile uint32_t t970_bt_cp[3];
+__attribute__((weak)) volatile uint32_t t970_bt_hci[26];
+__attribute__((weak)) volatile uint32_t t970_bt_sk[8];
+__attribute__((weak)) char              t970_bt_text[1024];
+
+// The two module entry points. Wi-Fi (UniXNU/Ath12kWifi) and Bluetooth
+// (UniXNU/QcaBluetooth) are cloned into drivers/ but deliberately not built
+// yet: both stage large pinned Linux sources, and the host's internal disk is
+// the scarce resource while the iPadOS root filesystem is being assembled.
+// Weak, so the real entry points win the moment those archives are linked.
+__attribute__((weak)) void t970_bluetooth_start(void) { }
+__attribute__((weak)) void t970_wifi_stack_run(uint64_t barPa) { (void) barPa; }

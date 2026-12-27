@@ -1,0 +1,67 @@
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -46,6 +46,7 @@
+ #include <libkern/OSDebug.h>
+ #include <DriverKit/OSAction.h>
+ #include <sys/proc.h>
++#include <pexpert/pexpert.h>
+ #include <sys/kauth.h>
+ #include <sys/codesign.h>
+ #include <sys/code_signing.h>
+@@ -6629,12 +6630,48 @@
+ }
+ } /* extern "C" */
+ 
++extern "C" void bootlog_stage(const char *);
++
++/* Apollo read-only display request observation, xnu-12377.121.6.
++ * The exact provider class scopes the trace; no client payload is recorded.
++ * Enter/dispatch/return distinguish IPC-lock waits from original dispatch.
++ */
++static unsigned
++apollo_display_method_begin(IOUserClient *client, uint32_t selector)
++{
++	IOService *provider = client->getProvider();
++	int enabled = 0;
++	if (!provider || strcmp(provider->getMetaClass()->getClassName(), "NativeLegacyDisplay") ||
++	    !PE_parse_boot_argn("apollo-display-trace", &enabled, sizeof(enabled)) || enabled != 1) {
++		return 0;
++	}
++	static unsigned reports;
++	unsigned index = __atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED);
++	if (index >= 256) return 0;
++	char line[192], name[17] = {};
++	proc_selfname(name, sizeof(name));
++	snprintf(line, sizeof(line), "Apollo display method: id=%u enter %s[%d] class=%s selector=%u",
++	    index + 1, name, proc_selfpid(), client->getMetaClass()->getClassName(), selector);
++	bootlog_stage(line);
++	return index + 1;
++}
++static void
++apollo_display_method_stage(unsigned token, const char *stage, IOReturn result)
++{
++	if (!token) return;
++	char line[112];
++	snprintf(line, sizeof(line), "Apollo display method: id=%u %s result=0x%x", token, stage, result);
++	bootlog_stage(line);
++}
++
+ IOReturn
+ IOUserClient::callExternalMethod(uint32_t selector, IOExternalMethodArguments * args)
+ {
+ 	IOReturn ret;
++	unsigned apolloTrace = apollo_display_method_begin(this, selector);
+ 
+ 	ipcEnter(defaultLocking ? (defaultLockingSingleThreadExternalMethod ? kIPCLockWrite : kIPCLockRead) : kIPCLockNone);
++	apollo_display_method_stage(apolloTrace, "dispatch", 0);
+ 	if (uc2022) {
+ 		ret = ((IOUserClient2022 *) this)->externalMethod(selector, (IOExternalMethodArgumentsOpaque *) args);
+ 	} else {
+@@ -6642,6 +6679,7 @@
+ 	}
+ 	ipcExit(defaultLocking ? (defaultLockingSingleThreadExternalMethod ? kIPCLockWrite : kIPCLockRead) : kIPCLockNone);
+ 
++	apollo_display_method_stage(apolloTrace, "return", ret);
+ 	return ret;
+ }
+ 

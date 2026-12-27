@@ -3,8 +3,8 @@
 // Adapted from the reference board's CpuFreqProbe (UniXNU-sheng, SM8550): the EPSS register
 // layout is the same qcom-cpufreq-hw-epss interface, and the SM8250 addresses and domain CPU
 // counts come from this board's own device tree (kona.dtsi:325-330) and the same SoC's pipa
-// port, which votes the identical hardware. This board's device tree declares no EPSS L3, so
-// the L3 window the SM8550 version maps is absent here. `cpufreq=<n>`:
+// port, which votes the identical hardware. The L3 cache's window: this tablet's own device tree under TWRP
+// (/soc/qcom,devfreq-l3, qcom,devfreq-fw) has en-base 0x18590000, ftbl-base 0x18590100, perf-base 0x18590320, levels 300..1612.8 MHz. `cpufreq=<n>`:
 //   1  read-only: report each domain's enable bit, current/requested level and its highest LUT entry
 //   2  additionally request that highest non-turbo level in domain 0 (the boot CPU's cluster)
 //   3  the same in every domain once it reads enabled, and the highest L3 level
@@ -30,15 +30,15 @@
 #include <machine/machine_routines.h>
 
 // periph14: mode 4 is load-driven DVFS (SM-T733 package/T733CpuPower.cpp + T733CpuPowerStartup.c, same EPSS windows on SM7325):
-// a 10 ms worker per domain takes the larger of (a) the busiest core's scheduler load over 200 ms, scaled so that 70 % load holds the
-// current frequency and 80 % goes to the top, and (b) the scheduler's perfcontrol class of what runs (UI 75 %, real time 100 %, a
-// thread that waited >= 1 ms 85 %, >= 5 ms 100 %, held for three passes), as a fraction of the top non-turbo level; it steps up at
+// a 10 ms worker per domain takes the larger of (a) the busiest core's scheduler load over 100 ms, scaled so that 70 % load holds the
+// current frequency and 80 % goes to the top, and (b) the scheduler's perfcontrol class of what runs (UI and real time 60 %, a
+// thread that waited >= 1 ms 65 %, >= 5 ms 80 %, held for three passes), as a fraction of the top non-turbo level; it steps up at
 // once and down after 300 ms. cpufreq-cap and the TSENS throttle below bound the top level.
 extern "C" kern_return_t processor_info(processor_t, processor_flavor_t, host_t *, processor_info_t, mach_msg_type_number_t *);
 extern "C" processor_t cpu_to_processor(int cpu);
 
 extern "C" {
-char native_cpufreq_row[120];
+char native_cpufreq_row[200];
 volatile uint32_t native_cpufreq_stage;
 }
 
@@ -69,6 +69,10 @@ unsigned gThrottle;
 int gTempC = -1000;
 volatile uint8_t *gTsens[2];
 uint32_t gCapKHz;
+// The L3 follows the fastest cluster's level (updateL3); cpufreq-l3=0 leaves the boot loader's level alone.
+constexpr uint64_t kL3Base = 0x18590000;
+Window gL3;
+uint32_t gL3KHz[kLutEntries]; unsigned gL3Rows, gL3Level, gL3Before = ~0u; uint64_t gL3Changes; bool gL3Ready;
 IOLock *gLock;
 
 uint32_t rd32(uintptr_t base, uint32_t reg) {return *reinterpret_cast<volatile uint32_t *>(base + reg);}
@@ -170,12 +174,14 @@ uint64_t gOneMs, gFiveMs;
 unsigned classPercent(unsigned cls) {
     switch (cls) {
     case PERFCONTROL_CLASS_IDLE: return 0;
-    case PERFCONTROL_CLASS_REALTIME: case PERFCONTROL_CLASS_ABOVEUI: return 100;
-    case PERFCONTROL_CLASS_UI: return 75;
-    case PERFCONTROL_CLASS_USER_INITIATED: return 70;
-    case PERFCONTROL_CLASS_NONUI: return 50;
-    case PERFCONTROL_CLASS_UTILITY: return 35;
-    default: return 20;
+    // A floor for the moment the thread runs, not the top: load decides above it. kernel40 answered 100 for real time, and some
+    // short real-time thread runs in every 30 ms, so the tablet stayed at the top level at 14 % load and reached 71 C.
+    case PERFCONTROL_CLASS_REALTIME: case PERFCONTROL_CLASS_ABOVEUI: return 60;
+    case PERFCONTROL_CLASS_UI: return 60;
+    case PERFCONTROL_CLASS_USER_INITIATED: return 50;
+    case PERFCONTROL_CLASS_NONUI: return 40;
+    case PERFCONTROL_CLASS_UTILITY: return 25;
+    default: return 15;
     }
 }
 void notePeak(unsigned cpu, uint32_t percent) {
@@ -190,12 +196,18 @@ void noteThread(unsigned cpu, struct perfcontrol_thread_data *data) {
     __atomic_fetch_add(&gDemand[cpu].notes, 1, __ATOMIC_RELAXED);
 }
 // Scheduler callbacks: atomics only, never the worker's lock.
+// iPadOS 27's XNU types the last, unused argument of both callbacks.
+#ifdef T970_IPADOS27
+using PerfTimeout = uint64_t;
+#else
+using PerfTimeout = void;
+#endif
 void perfSwitch(perfcontrol_event, uint32_t cpu, uint64_t, uint32_t, struct perfcontrol_thread_data *, struct perfcontrol_thread_data *on,
-                struct perfcontrol_cpu_counters *, void *) {
+                struct perfcontrol_cpu_counters *, PerfTimeout *) {
     if (cpu < 8 && on) __atomic_store_n(&gDemand[cpu].thread, on->thread_id, __ATOMIC_RELAXED);
     noteThread(cpu, on);
 }
-void perfUpdate(perfcontrol_event, uint32_t cpu, uint64_t, uint32_t, struct perfcontrol_thread_data *data, void *) {
+void perfUpdate(perfcontrol_event, uint32_t cpu, uint64_t, uint32_t, struct perfcontrol_thread_data *data, PerfTimeout *) {
     if (cpu < 8 && data && data->thread_id == __atomic_load_n(&gDemand[cpu].thread, __ATOMIC_RELAXED)) noteThread(cpu, data);
 }
 void perfOncore(perfcontrol_state_t, going_on_core_t data) {
@@ -203,7 +215,7 @@ void perfOncore(perfcontrol_state_t, going_on_core_t data) {
     if (cpu >= 8 || !data) return;
     const uint64_t latency = data->scheduling_latency_at_same_basepri;
     __atomic_store_n(&gDemand[cpu].latency, latency, __ATOMIC_RELAXED);
-    if (latency >= gFiveMs) notePeak(cpu, 100); else if (latency >= gOneMs) notePeak(cpu, 85);
+    if (latency >= gFiveMs) notePeak(cpu, 80); else if (latency >= gOneMs) notePeak(cpu, 65);
 }
 
 struct Dvfs {
@@ -249,6 +261,37 @@ unsigned choose(const Dvfs &v, uint32_t target, unsigned limit) {
     }
     return chosen;
 }
+// The L3's own levels, once: the same LUT rows as a domain's; the table ends at two equal frequencies.
+bool readL3() {
+    if (!gL3.va || !(rd32(gL3.va, kRegEnable) & 1)) return false;
+    gL3Rows = 0;
+    for (unsigned i = 0; i < kLutEntries; ++i) {
+        const uint32_t khz = lutKHz(rd32(gL3.va, kRegFreqLut + i * 4));
+        if (i && khz == gL3KHz[i - 1]) break;
+        // Anything outside this chip's known range (300..1612.8 MHz) means these are not L3 levels: never vote then.
+        if (khz < 200000 || khz > 1700000 || (i && khz < gL3KHz[i - 1])) {gL3Rows = 0; return false;}
+        gL3KHz[i] = khz; gL3Rows = i + 1;
+    }
+    if (gL3Rows < 2) return false;
+    gL3Before = rd32(gL3.va, kRegPerfState);
+    gL3Level = gL3Before < gL3Rows ? gL3Before : 0;
+    return true;
+}
+// Wants about two thirds of the fastest cluster's clock (1612 MHz from 2.4 GHz up), at once upwards, after 300 ms downwards.
+void updateL3() {
+    if (!gL3Ready) return;
+    static unsigned low;
+    uint32_t fastest = 0;
+    for (unsigned d = 0; d < 3; ++d) if (gDvfs[d].ready && gDvfs[d].khz[gDvfs[d].requested] > fastest) fastest = gDvfs[d].khz[gDvfs[d].requested];
+    const uint32_t target = (uint32_t)((uint64_t)fastest * 2 / 3);
+    unsigned level = 0;
+    while (level + 1 < gL3Rows && gL3KHz[level] < target) ++level;
+    if (level < gL3Level) {if (++low < 30) return;} else low = 0;
+    if (level == gL3Level) return;
+    low = 0;
+    wr32(gL3.va, kRegPerfState, level);
+    gL3Level = level; ++gL3Changes;
+}
 const unsigned kFirstCpu[3] = {0, 4, 7};
 void updateDomain(unsigned d, bool sample) {
     Dvfs &v = gDvfs[d];
@@ -263,6 +306,8 @@ void updateDomain(unsigned d, bool sample) {
     }
     if (peak >= v.held) {v.held = peak; v.hold = 3;} else if (v.hold && --v.hold == 0) v.held = peak;
     if (v.held > demand) demand = v.held;
+    // A cluster that is nearly idle needs no floor near the top (v.load is the busiest core over the last 100 ms).
+    if (v.load < 15 && demand > 35) demand = 35; else if (v.load < 35 && demand > 55) demand = 55;
     v.demand = demand;
     const unsigned limit = v.top > gThrottle ? v.top - gThrottle : 0;
     if (sample) {
@@ -323,12 +368,14 @@ void dvfsWorker(void *, wait_result_t) {
     unsigned ticks = 0;
     for (;;) {
         IOSleep(10);
-        const bool sample = ++ticks % 20 == 0;
+        const bool sample = ++ticks % 10 == 0;
         IOLockLock(gLock);
         for (unsigned d = 0; d < 3; ++d) {
             if (!gDvfs[d].ready && gDomain[d].va && (rd32(gDomain[d].va, kRegEnable) & 1)) gDvfs[d].ready = readTable(d);
             updateDomain(d, sample);
         }
+        if (!gL3Ready && ticks % 100 == 1) gL3Ready = readL3();
+        updateL3();
         ++gDvfsPasses;
         IOLockUnlock(gLock);
     }
@@ -344,6 +391,8 @@ void refreshRow() {
     char *out = native_cpufreq_row;
     const size_t cap = sizeof(native_cpufreq_row);
     unsigned n = (unsigned)snprintf(out, cap, "CPUFREQ t%dC thr%u", gTempC, gThrottle);
+    if (gL3Ready) n += (unsigned)snprintf(out + n, cap - n, " L3 %u/%u n%llu", gL3KHz[gL3Level] / 1000, gL3Before < gL3Rows ? gL3KHz[gL3Before] / 1000 : gL3Before,
+                                          (unsigned long long)gL3Changes);
     for (unsigned d = 0; d < 3 && n < cap; ++d) {
         Window &w = gDomain[d];
         if (!w.va) {n += (unsigned)snprintf(out + n, cap - n, " d%u:nomap", d); continue;}
@@ -385,6 +434,9 @@ extern "C" void sheng_cpufreq_probe(void) {
     native_cpufreq_stage = 1;
     gCapKHz = capMHz * 1000;
     for (unsigned d = 0; d < 3; ++d) mapWindow(gDomain[d], kDomainBase[d]);
+    unsigned l3 = 1;
+    PE_parse_boot_argn("cpufreq-l3", &l3, sizeof(l3));
+    if (l3 && mode >= 4) mapWindow(gL3, kL3Base);
     gMode = mode;
     sheng_cpufreq_poll();
     if (gMode >= 4 && !gDvfsStarted) {

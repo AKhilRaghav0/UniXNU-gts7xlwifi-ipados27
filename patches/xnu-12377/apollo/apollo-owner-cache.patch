@@ -1,0 +1,178 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9195,6 +9195,166 @@
+ }
+ #endif
+ 
++/* Canonical standalone-library view; native bindfs keeps both layers read-only. */
++static int
++apollo_owner_libraries_prepare(proc_t p, user_addr_t scratch, mount_t cache_mount, dev_t selected, dev_t root_device)
++{
++    extern volatile int native_bindfs_boot_mount;
++    extern int bindfs_getbackingvnode(vnode_t, vnode_t *);
++    extern int native_sm8250_ufs_authenticates_root(dev_t);
++    extern int native_sm8250_ufs_authenticates_systemos(dev_t);
++    int enabled = 0;
++    PE_parse_boot_argn("apollo-systemos-libs", &enabled, sizeof(enabled));
++    if (enabled != 1) return 0;
++    if (!(vfs_flags(cache_mount) & MNT_RDONLY) || !native_sm8250_ufs_authenticates_systemos(selected)) return EAUTH;
++    vnode_t source = NULLVP;
++    int error = vnode_lookup("/private/preboot/usr/lib", 0, &source, vfs_context_current());
++    if (error) return error;
++    int valid = vnode_mount(source) == cache_mount && vnode_vtype(source) == VDIR;
++    vnode_put(source);
++    if (!valid) return EAUTH;
++    struct mount_args request = {.type = scratch + 0xa00, .path = scratch + 0xa20,
++        .flags = MNT_RDONLY | MNT_UNION, .data = scratch + 0xb00};
++    int32_t result = 0;
++    if ((error = copyout("bindfs", request.type, 7)) ||
++        (error = copyout("/usr/lib", request.path, 9)) ||
++        (error = copyout("/private/preboot/usr/lib", request.data, 25))) return error;
++    if (__atomic_exchange_n(&native_bindfs_boot_mount, 1, __ATOMIC_ACQ_REL)) return EBUSY;
++    error = mount(p, &request, &result);
++    __atomic_store_n(&native_bindfs_boot_mount, 0, __ATOMIC_RELEASE);
++    char line[128];
++    snprintf(line, sizeof(line), "Apollo SystemOS library bind mount result=%d", error); bootlog_stage(line);
++    if (error) return error;
++    vnode_t file = NULLVP, backing = NULLVP;
++    error = vnode_lookup("/usr/lib/libobjc-trampolines.dylib", 0, &file, vfs_context_current());
++    if (error) return error;
++    mount_t view = vnode_mount(file);
++    valid = !strcmp(vfs_statfs(view)->f_fstypename, "bindfs") &&
++        (vfs_flags(view) & (MNT_RDONLY | MNT_UNION)) == (MNT_RDONLY | MNT_UNION) &&
++        vnode_vtype(file) == VREG;
++    if (valid) {
++        error = bindfs_getbackingvnode(file, &backing);
++        valid = !error && backing && vnode_mount(backing) == cache_mount && vnode_vtype(backing) == VREG;
++    }
++    if (backing) vnode_put(backing);
++    vnode_put(file);
++    if (!valid || !(vfs_flags(vnode_mount(rootvnode)) & MNT_RDONLY) ||
++        !native_sm8250_ufs_authenticates_root(root_device) ||
++        !native_sm8250_ufs_authenticates_systemos(selected)) return EAUTH;
++    bootlog_stage("Apollo /usr/lib trampoline resolves to authenticated read-only SystemOS backing");
++    return 0;
++}
++
++/* Apollo authenticated read-only cache composition, checked on xnu-12377.121.6.
++ * Mount payload follows the existing offline-owner-systemos-mount.patch.
++ * No Apple handler is patched and no disk write is requested. */
++static int
++apollo_owner_bind_dir(proc_t p, user_addr_t scratch, mount_t cache_mount, const char *src, const char *dst)
++{
++    extern volatile int native_bindfs_boot_mount;
++    vnode_t node = NULLVP;
++    int error = vnode_lookup(src, 0, &node, vfs_context_current());
++    if (error) return 0;
++    int valid = vnode_mount(node) == cache_mount && vnode_vtype(node) == VDIR;
++    vnode_put(node);
++    if (!valid) return EAUTH;
++    node = NULLVP;
++    if (vnode_lookup(dst, 0, &node, vfs_context_current()) != 0) return 0;
++    valid = vnode_vtype(node) == VDIR;
++    vnode_put(node);
++    if (!valid) return 0;
++    struct mount_args request = {.type = scratch + 0xc00, .path = scratch + 0xc40,
++        .flags = MNT_RDONLY | MNT_UNION, .data = scratch + 0xd00};
++    int32_t result = 0;
++    if ((error = copyout("bindfs", request.type, 7)) ||
++        (error = copyout(dst, request.path, strlen(dst) + 1)) ||
++        (error = copyout(src, request.data, strlen(src) + 1))) return error;
++    if (__atomic_exchange_n(&native_bindfs_boot_mount, 1, __ATOMIC_ACQ_REL)) return EBUSY;
++    error = mount(p, &request, &result);
++    __atomic_store_n(&native_bindfs_boot_mount, 0, __ATOMIC_RELEASE);
++    char line[160];
++    snprintf(line, sizeof(line), "Apollo SystemOS bind %s result=%d", dst, error);
++    bootlog_stage(line);
++    return error;
++}
++
++static int
++apollo_owner_cache_prepare(proc_t p, user_addr_t scratch, user_addr_t *envp)
++{
++	extern int native_sm8250_ufs_authenticates_root(dev_t);
++	extern int native_sm8250_ufs_authenticates_systemos(dev_t);
++	extern int native_sm8250_ufs_systemos_device(dev_t *, char *, size_t);
++	extern void commpage_update_dyld_flags(uint64_t);
++	int requested = 0;
++	PE_parse_boot_argn("apollo-owner-cache", &requested, sizeof(requested));
++	if (requested != 1) return 0;
++	mount_t os_mount = vnode_mount(rootvnode);
++	vnode_t devvp = vfs_devvp(os_mount);
++	dev_t root_device = devvp ? vnode_specrdev(devvp) : NODEV;
++	if (devvp) vnode_put(devvp);
++	if (!(vfs_flags(os_mount) & MNT_RDONLY) || !native_sm8250_ufs_authenticates_root(root_device)) return EAUTH;
++	dev_t selected = NODEV;
++	char device_path[64] = {0};
++	if (!native_sm8250_ufs_systemos_device(&selected, device_path, sizeof(device_path))) return EAUTH;
++	boot_progress_stage("Apollo verified SystemOS device selected");
++	bootlog_stage(device_path);
++	const char *mountpoint = "/private/preboot";
++	const char *environment = "DYLD_SHARED_CACHE_DIR=/private/preboot/System/Library/Caches/com.apple.dyld";
++	user64_addr_t spec = scratch + 0x160;
++	uint64_t mount_flags = MNT_RDONLY;
++	uint16_t mount_mode = 1;
++	uint32_t anonymous_owner = 99;
++	uint8_t mount_data[0x150] = {0};
++	memcpy(mount_data, &spec, sizeof(spec));
++	memcpy(mount_data + 8, &mount_flags, sizeof(mount_flags));
++	memcpy(mount_data + 16, &mount_mode, sizeof(mount_mode));
++	memcpy(mount_data + 0x144, &anonymous_owner, sizeof(anonymous_owner));
++	memcpy(mount_data + 0x148, &anonymous_owner, sizeof(anonymous_owner));
++	struct mount_args request = {.type = scratch + 0x100, .path = scratch + 0x120,
++	    .flags = MNT_RDONLY, .data = scratch + 0x200};
++	int error = 0; int32_t result = 0;
++	if ((error = copyout("apfs", request.type, 5)) != 0 ||
++	    (error = copyout(mountpoint, request.path, strlen(mountpoint) + 1)) != 0 ||
++	    (error = copyout(device_path, spec, strlen(device_path) + 1)) != 0 ||
++	    (error = copyout(mount_data, request.data, sizeof(mount_data))) != 0) return error;
++	boot_progress_stage("Apollo verified SystemOS mount enter");
++	error = mount(p, &request, &result);
++	char line[128];
++	snprintf(line, sizeof(line), "Apollo verified SystemOS mount result=%d", error); bootlog_stage(line);
++	if (error) return error;
++	vnode_t cache_root = NULLVP;
++	if ((error = vnode_lookup(mountpoint, 0, &cache_root, vfs_context_current())) != 0) return error;
++	mount_t cache_mount = vnode_mount(cache_root);
++	devvp = vfs_devvp(cache_mount);
++	dev_t actual = devvp ? vnode_specrdev(devvp) : NODEV;
++	if (devvp) vnode_put(devvp);
++	int authorized = (vfs_flags(cache_mount) & MNT_RDONLY) && actual == selected &&
++	    !strcmp(vfs_statfs(cache_mount)->f_fstypename, "apfs") &&
++	    native_sm8250_ufs_authenticates_systemos(actual);
++	vnode_put(cache_root);
++	if (!authorized || !(vfs_flags(os_mount) & MNT_RDONLY) ||
++	    !native_sm8250_ufs_authenticates_root(root_device)) return EAUTH;
++	if ((error = apollo_owner_libraries_prepare(p, scratch, cache_mount, selected, root_device))) return error;
++	int libs_enabled = 0;
++	PE_parse_boot_argn("apollo-systemos-libs", &libs_enabled, sizeof(libs_enabled));
++	if (libs_enabled == 1) {
++	    if ((error = apollo_owner_bind_dir(p, scratch, cache_mount, "/private/preboot/System/Library/PrivateFrameworks", "/System/Library/PrivateFrameworks"))) return error;
++	    if ((error = apollo_owner_bind_dir(p, scratch, cache_mount, "/private/preboot/System/Library/Frameworks", "/System/Library/Frameworks"))) return error;
++	}
++	const char *fallback = "DYLD_FALLBACK_LIBRARY_PATH=/private/preboot/usr/lib";
++	user64_addr_t vector[3] = {scratch + 0x400, scratch + 0x600, USER_ADDR_NULL};
++	if ((error = copyout(environment, vector[0], strlen(environment) + 1)) != 0 ||
++	    (error = copyout(fallback, vector[1], strlen(fallback) + 1)) != 0 ||
++	    (error = copyout(vector, scratch + 0x500, sizeof(vector))) != 0) return error;
++	*envp = scratch + 0x500;
++	bootlog_stage("Apollo authenticated SystemOS standalone library fallback published");
++	/* Publish only after the actual OS and SystemOS devices both authenticate. */
++	dyld_flags |= UINT64_C(8);
++	commpage_update_dyld_flags(dyld_flags);
++	boot_progress_stage("Apollo OS and SystemOS authorized; owner-cache flags published");
++	return 0;
++}
++
+ static int
+ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path, user_addr_t envp)
+ {
+@@ -9338,6 +9498,8 @@
+ 	(void) mach_vm_allocate_kernel(map, &scratch_addr, map_page_size,
+ 	    VM_MAP_KERNEL_FLAGS_ANYWHERE());
+ 	user_addr_t init_envp = USER_ADDR_NULL;
++	int apollo_cache_error = apollo_owner_cache_prepare(p, (user_addr_t)scratch_addr, &init_envp);
++	if (apollo_cache_error) panic("Apollo authenticated SystemOS mount failed: %d", apollo_cache_error);
+ #if defined(XNU_OWNER_CACHE_MOUNT) && XNU_OWNER_CACHE_MOUNT
+ 	boot_progress_stage("SystemOS mount enter");
+ 	int cache_error = native_owner_cache_prepare(p, (user_addr_t)scratch_addr, &init_envp);

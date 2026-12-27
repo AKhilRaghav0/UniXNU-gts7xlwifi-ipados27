@@ -11,6 +11,8 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import sys as _s; _s.path.insert(0, str(Path(__file__).resolve().parent))
+from kernel_target import TRIPLE  # noqa: E402  the kernel build's target (arm64e for iPadOS 27)
 import re
 import subprocess
 
@@ -45,7 +47,7 @@ assembly = out / 'original-bindings.S'
 assembly.write_text(''.join(f'.globl {n}\n.set {n}, {v:#x}\n' for n, v in bindings.items()))
 objects = [str(obj)]
 if bindings:
-    subprocess.run(['clang', '-target', 'arm64-apple-ios17.0', '-c', str(assembly), '-o', str(out / 'original-bindings.o')], check=True)
+    subprocess.run(['clang', '-target', TRIPLE, '-c', str(assembly), '-o', str(out / 'original-bindings.o')], check=True)
     objects.append(str(out / 'original-bindings.o'))
 archive = out / args.archive
 archive.unlink(missing_ok=True)

@@ -42,6 +42,8 @@ struct NativeAdrenoMetalDiag {
     char report2[64];        /* the plugin's Turnip-phase line (text starting "T " or "W "), latest */
     uint32_t grants;         /* opens granted to the render server by this driver in place of the sandbox verdict (the view in GpuPowerProbe.cpp ends before this) */
 } native_adreno_metal_diag;
+/* The render server's own plugin lines for the USB log (package/BootProgress.c): [0] its result, [1] its device phase or why it has none. */
+extern "C" const char *native_adreno_report_line(unsigned i) {return i?native_adreno_metal_diag.report2:native_adreno_metal_diag.report;}
 /* BO CPU views (clientMemoryForType for a BO token): [0] calls, [1] new descriptors, [2] served from the view cache, [3] refused (not a BO / out of
  * resources), [4] last refusal's IOReturn, [5] threads inside now. int-115 showed a backboardd thread in IOConnectMapMemory64 ~650 times a second. */
 extern "C" {volatile uint32_t native_adreno_view_diag[6],native_adreno_view_kept;}   /* kept: BoCpuUnmap calls that left the view for another lease */

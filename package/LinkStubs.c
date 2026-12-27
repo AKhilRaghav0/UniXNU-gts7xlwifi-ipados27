@@ -9,6 +9,9 @@
 // at the link. Set the displayed switch back to n and this definition has to come back with it.
 #include <stdint.h>
 
+#if XNU_NATIVE_LEGACY_DISPLAY && defined(T970_IPADOS27)
+/* iPadOS 27: build-t970-gop-27.py binds the original stride getter, which returns bytes. */
+#elif XNU_NATIVE_LEGACY_DISPLAY
 /* From UniXNU-alioth 520581af, now that GopFramebuffer is linked: the compositor's IOSurface stride
  * field can hold pixels while native_legacy_surface_bounds compares it with width*4. Take the field as
  * pixels when the allocation and the row count prove it, and leave a getter that returns bytes alone. */
@@ -23,6 +26,13 @@ unsigned long long native_legacy_surface_stride(void *surface) {
     if (stride && allocation && height && stride <= allocation / height / 4) return stride * 4;
     return stride;
 }
+#else
+/* iPadOS 27 stage 1: no display archive. The first hook needs offline-legacy-register=1; bsd_init calls the second, which has nothing to bind. */
+void native_legacy_display_probe(void);
+void native_legacy_display_probe(void) {}
+void native_legacy_display_late_probe(void);
+void native_legacy_display_late_probe(void) {}
+#endif
 
 // ShengUfs imports this as a weak reference, which a kernel link still has to resolve.
 // alioth leaves CONFIG_XNU_BOOT_PROGRESS unset, so libBootProgress.a is not linked.
@@ -69,7 +79,7 @@ __attribute__((weak)) uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t 
 // Diagnostics of components this board does not select yet (GOP display, GPU, HID, touch, USB debug, UFS log).
 // BootProgress.c imports each as weak_import and tests its address before use, but a static kernel link still
 // needs a definition. Zero-valued and weak: the real component's definition replaces each one when it moves here.
-#define T970_WEAK __attribute__((weak))
+#define T970_WEAK __attribute__((weak, visibility("hidden")))
 T970_WEAK volatile uint32_t native_gop_failures, native_gop_ready, native_hid_stage, native_hid_touch_status;
 T970_WEAK volatile uint64_t native_gop_transfers;
 T970_WEAK char native_gpu_rows[1][120];
@@ -139,3 +149,10 @@ __attribute__((weak)) unsigned int native_pmap_user_mappings(unsigned int page, 
 	return 0;
 }
 __attribute__((weak)) volatile uint32_t native_adreno_bad_physical[4];
+
+// NativeRamBlock's optional hooks this kernel does not have: the write-back store (never opened, data-persist is off) and the
+// early page release (boot-payload-release is off). Both answer "failed".
+long native_ufs_store_write_cached(void);
+__attribute__((weak)) long native_ufs_store_write_cached(void) { return 0; }
+long ml_static_mfree_prepare(void);
+__attribute__((weak)) long ml_static_mfree_prepare(void) { return 0; }

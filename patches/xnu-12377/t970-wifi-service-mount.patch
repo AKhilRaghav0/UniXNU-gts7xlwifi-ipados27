@@ -1,0 +1,72 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8207,6 +8207,9 @@
+ volatile int native_gpu_addon2_status = -1;
+ volatile int native_gpu_addon3_stage = 0;
+ volatile int native_gpu_addon3_status = -1;
++/* gts7xlwifi: wifi and bluetooth service files the addon install wrote this boot (see the service mounts below). */
++static int t970_wifi_xpc_written;
++volatile int t970_wifi_mounts[4] = {0, -1, 0, -1};   /* launchd cache stage and status, helper stage and status; stage 6 = deferred */
+ volatile int native_gpu_addon4_stage = 0;
+ volatile int native_gpu_addon4_status = -1;
+ volatile int native_gpu_addon5_stage = 0;
+@@ -8490,6 +8493,9 @@
+ 			native_gpu_addon_error = error;
+ 		} else {
+ 			native_gpu_addon_written++;
++			if (!strncmp(name, "wifi-", 5) || !strncmp(name, "bluetooth-", 10)) {
++				t970_wifi_xpc_written++;
++			}
+ 		}
+ 		at += (packed + 7) & ~7ULL;
+ 	}
+@@ -8732,6 +8738,48 @@
+ 	native_gpu_addon_mount(p, scratch, 0xa00, audio_source, sizeof(audio_source), audio_point, sizeof(audio_point),
+ 	    "/System/Library/Audio/Plug-Ins/HAL/BuiltinAudioPlugin.driver", "/System/Library/Audio/Plug-Ins/HAL/T970Audio.driver/Info.plist",
+ 	    &native_gpu_addon4_stage, &native_gpu_addon4_status);
++	/* gts7xlwifi: the Wi-Fi supplicant service, with t970-wifi-svc=1 (after UniXNU-sheng's sheng-wifi-launchd-cache.patch for 24A446):
++	 * launchd's job dictionary with the supplicant's job added, and its executable in /usr/libexec, both from the addon and in the
++	 * owner trust cache. On iPadOS 17 this tablet hung in a write when the dictionary was mounted in the boot that had just written
++	 * it, so that boot keeps the system's own (stage 6) and Wi-Fi starts with the next one; bit 2 mounts at once (emulator). */
++	uint32_t wifi_service = 0;
++	if (PE_parse_boot_argn("t970-wifi-svc", &wifi_service, sizeof(wifi_service)) && (wifi_service & 1)) {
++		if (t970_wifi_xpc_written && !(wifi_service & 4)) {
++			t970_wifi_mounts[0] = 6;
++			t970_wifi_mounts[1] = t970_wifi_xpc_written;
++		} else {
++			static const char xpc_source[] = "/private/var/ngpu/wifi-xpc", xpc_point[] = "/System/Library/xpc";
++			static const char bin_source[] = "/private/var/ngpu/wifi-bin", bin_point[] = "/usr/libexec";
++			native_gpu_addon_mount(p, scratch, 0xa00, bin_source, sizeof(bin_source), bin_point, sizeof(bin_point),
++			    "/usr/libexec/launchd_cache_loader", "/usr/libexec/unixnu-wpa_supplicant", &t970_wifi_mounts[2], &t970_wifi_mounts[3]);
++			if (t970_wifi_mounts[2] == 5) {
++				native_gpu_addon_mount(p, scratch, 0xa00, xpc_source, sizeof(xpc_source), xpc_point, sizeof(xpc_point),
++				    "/System/Library/xpc/foreground_user_endpoints.plist", "/System/Library/xpc/launchd.plist",
++				    &t970_wifi_mounts[0], &t970_wifi_mounts[1]);
++			}
++		}
++		printf("t970 wifi: launchd cache mount %d/%d, helper mount %d/%d\n", t970_wifi_mounts[0], t970_wifi_mounts[1],
++		    t970_wifi_mounts[2], t970_wifi_mounts[3]);
++	}
++	/* gts7xlwifi: Bluetooth's services, with t970-bt=1 (after UniXNU-sheng's sheng-bluetooth-runtime.patch): the capability library over
++	 * /usr/lib, then BlueTool and bluetoothd over /usr/sbin, under the same not-in-the-boot-that-wrote-them rule. */
++	uint32_t bluetooth_service = 0;
++	if (PE_parse_boot_argn("t970-bt", &bluetooth_service, sizeof(bluetooth_service)) && (bluetooth_service & 1)) {
++		static volatile int bt_lib[2] = {0, -1}, bt_bin[2] = {0, -1};
++		if (t970_wifi_xpc_written && !(wifi_service & 4)) {
++			bt_lib[0] = 6;
++		} else {
++			static const char lib_source[] = "/private/var/ngpu/bluetooth-lib", lib_point[] = "/usr/lib";
++			static const char sbin_source[] = "/private/var/ngpu/bluetooth-bin", sbin_point[] = "/usr/sbin";
++			native_gpu_addon_mount(p, scratch, 0xa00, lib_source, sizeof(lib_source), lib_point, sizeof(lib_point),
++			    "/usr/lib/dyld", "/usr/lib/QcaBTType0.dylib", &bt_lib[0], &bt_lib[1]);
++			if (bt_lib[0] == 5) {
++				native_gpu_addon_mount(p, scratch, 0xa00, sbin_source, sizeof(sbin_source), sbin_point, sizeof(sbin_point),
++				    "/usr/sbin/notifyd", "/usr/sbin/QcaBluetooth.runtime", &bt_bin[0], &bt_bin[1]);
++			}
++		}
++		printf("t970 bt: library mount %d/%d, service mount %d/%d\n", bt_lib[0], bt_lib[1], bt_bin[0], bt_bin[1]);
++	}
+ 	native_cryptex_os_view(p, scratch);
+ 	native_gestalt_cache_drop(p, scratch);
+ 	native_ls_store_drop(p, scratch);

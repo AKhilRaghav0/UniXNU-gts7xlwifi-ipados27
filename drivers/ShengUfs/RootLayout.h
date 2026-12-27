@@ -20,6 +20,8 @@ struct RootLayout {
   uint32_t gptHeaderCrc, gptEntriesCrc, gptEntryCount;
   uint32_t windows;
   RootWindow window[4];
+  uint32_t objects;                       // version 2: data the kernel reads itself (policy tables, firmware)
+  RootWindow object[4];
   uint32_t manifestStatus;                // 0 ok, 1 no manifest magic, 2 bad version/count, 3 hash, 4 bounds, 5 names, 6 overlap, 7 attributes
   uint32_t magic0, magic1;                // first 8 bytes of the partition's first block
   uint32_t ext4Magic;                     // 16 bits at byte 1080 of the partition (0xef53 on Linux ext4)
@@ -28,7 +30,7 @@ struct RootLayout {
   uint32_t hfsMagic;                      // big-endian 16 bits at byte 1024 (0x482b HFS+, 0x4858 HFSX)
 };
 
-static uint8_t gScratch[kDataMax];
+static uint8_t *gScratch;                 // kDataMax bytes, allocated by the layout parser, its first user (iPadOS 27: no room in __DATA)
 
 static uint32_t le32 (const uint8_t *at)
 {
@@ -94,6 +96,11 @@ static bool findRootLayout (RootLayout *layout, const char **why)
 {
   gRootDiagnostic.stage = "GPT header";
   bzero (layout, sizeof (*layout));
+  if (!gScratch) gScratch = static_cast<uint8_t *> (IOMallocAligned (kDataMax, 4096));
+  if (!gScratch) {
+    *why = "scratch allocation";
+    return false;
+  }
   if (hostRead4k (0, 1, 1, gScratch) != kIOReturnSuccess) {
     *why = "GPT header read";
     return false;
@@ -137,9 +144,14 @@ static bool findRootLayout (RootLayout *layout, const char **why)
     *why = "GPT entries CRC";
     return false;
   }
-  // gts7xlwifi: the iPadOS root image and Data live in the former Windows partition (sda39);
-  // Android userdata is never opened.
-  static const char wanted[] = "windows";
+  // gts7xlwifi: rui's own unit was a Windows dual-boot machine, so the iPadOS root image and Data
+  // lived in the former Windows partition (sda39, GPT label "windows") and Android userdata was
+  // deliberately never opened. THIS unit has no Windows partition at all: its GPT has no "windows"
+  // and no "winre", which is why the boot page reported "no userdata partition" (probe=23 match=1
+  // root=2) and why no SHLOG001 log was ever written. The root image is flashed to Android
+  // userdata (sda36) here, with the owner's agreement that nothing on it matters, so that is the
+  // partition to open. The failure string below still says "userdata" and is now literally true.
+  static const char wanted[] = "userdata";   // iPadOS 27: 14 GB of images do not fit in "super"; userdata was emptied 2026-12-26
   bool found = false;
   for (uint32_t index = 0; index < count; index++) {
     const uint8_t *entry = gScratch + index * 128;
@@ -163,9 +175,15 @@ static bool findRootLayout (RootLayout *layout, const char **why)
         break;
       }
     }
-    // gts7xlwifi: the diagnostic log goes to "winre" (the old Windows recovery partition), never to Android partitions and
-    // never into the Data container, which fills sda39 to within 1 MiB of its end.
-    static const char logWanted[] = "winre";
+    // gts7xlwifi: rui's log went to "winre", the old Windows recovery partition. This unit has no
+    // winre, so native_ufs_log_open refused every boot with "no winre partition for the log" and
+    // no SHLOG001 was ever written - which is why the screen was the only diagnostic channel.
+    // Point it at userdata instead: the log takes the last kLogReserveBlocks (32 MiB) and the
+    // kExportBlocks (256 MiB) below them, i.e. the last 288 MiB, all inside the 1024 MiB default
+    // reserve at the end of the partition. The flashed root image is 8.74 GiB at the start of a
+    // 107 GiB partition, so the two cannot meet, and native_ufs_log_open still enforces that with
+    // its "overlaps the root image" check.
+    static const char logWanted[] = "userdata";   // iPadOS 27: 14 GB of images do not fit in "super"; userdata was emptied 2026-12-26
     bool logMatch = true;
     for (unsigned c = 0; c < sizeof (logWanted); c++) {
       if (entry[56 + 2 * c] != static_cast<uint8_t> (logWanted[c]) || entry[57 + 2 * c] != 0) {
@@ -213,7 +231,9 @@ static bool findRootLayout (RootLayout *layout, const char **why)
     uint32_t version = le32 (gScratch + 8), n = le32 (gScratch + 12);
     uint64_t imageBytes = le64 (gScratch + 16);
     layout->manifestStatus = 2;
-    if (version == 1 && n && n <= 4) {
+    // Version 1 holds windows only. Version 2 adds data objects (flags 3, 4096-byte blocks), which are read
+    // by the kernel and never published as block devices; a version 1 parser refuses such a manifest.
+    if ((version == 1 && n && n <= 4) || (version == 2 && n && n <= 8)) {
       SHA256_CTX context;
       uint8_t digest[32];
       SHA256_Init (&context);
@@ -227,12 +247,14 @@ static bool findRootLayout (RootLayout *layout, const char **why)
         for (uint32_t index = 0; index < n && bounds; index++) {
           const uint8_t *entry = gScratch + 24 + 128 * index;
           uint64_t offset = le64 (entry + 32), size = le64 (entry + 40);
-          if ((offset & 4095) || offset < 4096 || (size & 511) || !size || offset >= imageBytes ||
+          const bool isWindow = le32 (entry + 48) == 512 && le32 (entry + 52) == 1;
+          const bool isObject = version == 2 && le32 (entry + 48) == 4096 && le32 (entry + 52) == 3;
+          if ((offset & 4095) || offset < 4096 || (isWindow && (size & 511)) || !size || offset >= imageBytes ||
               size > imageBytes - offset || ((size + 4095) & ~4095ULL) > imageBytes - offset) {
             bounds = false;
             break;
           }
-          if (le32 (entry + 48) != 512 || le32 (entry + 52) != 1) {
+          if ((!isWindow && !isObject) || (isWindow && layout->windows == 4) || (isObject && layout->objects == 4)) {
             layout->manifestStatus = 7; bounds = false; break;
           }
           unsigned length = 0;
@@ -240,8 +262,8 @@ static bool findRootLayout (RootLayout *layout, const char **why)
           if (!length || length == 32 || entry[length] != 0) {
             layout->manifestStatus = 5; bounds = false; break;
           }
-          for (uint32_t prior = 0; prior < index; ++prior) {
-            const RootWindow &other = layout->window[prior];
+          for (uint32_t prior = 0; prior < layout->windows + layout->objects; ++prior) {
+            const RootWindow &other = prior < layout->windows ? layout->window[prior] : layout->object[prior - layout->windows];
             if (!strcmp (reinterpret_cast<const char *> (entry), other.name)) {
               layout->manifestStatus = 5; bounds = false; break;
             }
@@ -252,16 +274,22 @@ static bool findRootLayout (RootLayout *layout, const char **why)
             }
           }
           if (!bounds) break;
-          memcpy (layout->window[index].name, entry, 32);
-          layout->window[index].name[31] = 0;
-          layout->window[index].offset = offset;
-          layout->window[index].size = size;
-          memcpy (layout->window[index].sha256, entry + 56, 32);
+          RootWindow &slot = isWindow ? layout->window[layout->windows++] : layout->object[layout->objects++];
+          memcpy (slot.name, entry, 32);
+          slot.name[31] = 0;
+          slot.offset = offset;
+          slot.size = size;
+          memcpy (slot.sha256, entry + 56, 32);
+        }
+        if (bounds && !layout->windows) {
+          layout->manifestStatus = 7;
+          bounds = false;
         }
         if (bounds) {
-          layout->windows = n;
           layout->imageBytes = imageBytes;
           layout->manifestStatus = 0;
+        } else {
+          layout->windows = layout->objects = 0;
         }
       }
     }

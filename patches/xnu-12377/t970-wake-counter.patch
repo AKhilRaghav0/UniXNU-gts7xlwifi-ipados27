@@ -1,0 +1,137 @@
+diff --git a/osfmk/kern/timer_call.c b/osfmk/kern/timer_call.c
+--- a/osfmk/kern/timer_call.c
++++ b/osfmk/kern/timer_call.c
+@@ -39,6 +39,7 @@
+ #include <kern/timer_queue.h>
+ #include <kern/thread.h>
+ #include <kern/thread_group.h>
++#include <kern/task.h>
+ #include <kern/policy_internal.h>
+ 
+ #include <sys/kdebug.h>
+@@ -909,6 +910,86 @@
+ 
+ 
+ static uint32_t timer_queue_expire_lock_skips;
++/*
++ * gts7xlwifi: who wakes the cores. Every expired timer is counted by its target: kind 1 a thread whose timed wait ran out (value: its thread
++ * id), 2 any other timer callback (its unslid address), 3 a program's kevent timer (its pid). The board log prints the busiest of the last
++ * interval. Interrupt context, no locks: a full table drops the newcomer into t970_wake_lost.
++ */
++#define T970_WAKES 192
++struct t970_wake { uint64_t key; uint64_t where; uint32_t count, pid, seen; char name[20]; };
++static struct t970_wake t970_wakes[T970_WAKES];
++static uint32_t t970_wake_lost;
++struct proc;
++extern void *get_bsdtask_info(task_t);
++extern char *proc_name_address(void *p);
++extern void thread_timer_expire(void *p0, void *p1);
++void t970_wake_note(unsigned kind, uint64_t value, uint64_t where, int pid, const char *name);
++unsigned t970_wake_rows(char rows[][120], unsigned capacity);
++
++void
++t970_wake_note(unsigned kind, uint64_t value, uint64_t where, int pid, const char *name)
++{
++	const uint64_t key = value << 2 | kind;
++	const unsigned start = (unsigned)((key * 0x9e3779b97f4a7c15ull) >> 40);
++
++	for (unsigned i = 0; i < 24; i++) {
++		struct t970_wake *slot = &t970_wakes[(start + i) % T970_WAKES];
++		const uint64_t held = os_atomic_load(&slot->key, relaxed);
++		if (held == key || (held == 0 && os_atomic_cmpxchg(&slot->key, 0, key, relaxed)) || os_atomic_load(&slot->key, relaxed) == key) {
++			slot->pid = (uint32_t)pid;
++			slot->where = where;
++			if (name != NULL && slot->name[0] == 0) {
++				strlcpy(slot->name, name, sizeof(slot->name));
++			}
++			os_atomic_inc(&slot->count, relaxed);
++			return;
++		}
++	}
++	os_atomic_inc(&t970_wake_lost, relaxed);
++}
++
++/* One reader (the board log's thread). Row 0 the totals, then the busiest by count since the last call. */
++unsigned
++t970_wake_rows(char rows[][120], unsigned capacity)
++{
++	static uint64_t last;
++	static uint32_t delta[T970_WAKES];
++	uint64_t ns = 0, total = 0;
++	const uint64_t now = mach_absolute_time();
++	unsigned n = 1;
++
++	if (capacity < 2) {
++		return 0;
++	}
++	absolutetime_to_nanoseconds(now - last, &ns);
++	last = now;
++	for (unsigned i = 0; i < T970_WAKES; i++) {
++		const uint32_t count = os_atomic_load(&t970_wakes[i].count, relaxed);
++		delta[i] = count - t970_wakes[i].seen;
++		t970_wakes[i].seen = count;
++		total += delta[i];
++	}
++	snprintf(rows[0], 120, "[wakes] %llu timers in %llu ms, lost %u", total, ns / 1000000, t970_wake_lost);
++	while (n < capacity) {
++		unsigned best = 0;
++		for (unsigned i = 1; i < T970_WAKES; i++) {
++			if (delta[i] > delta[best]) {
++				best = i;
++			}
++		}
++		if (delta[best] < 4) {
++			break;
++		}
++		const struct t970_wake *w = &t970_wakes[best];
++		const unsigned kind = (unsigned)(w->key & 3);
++		snprintf(rows[n], 120, "[wakes %u] %u kind %u %llx pid %u %.19s at %llx", n, delta[best], kind, w->key >> 2, w->pid,
++		    kind == 2 ? "callback" : w->name[0] ? w->name : "kernel", w->where);
++		n++;
++		delta[best] = 0;
++	}
++	return n;
++}
++
+ uint64_t
+ timer_queue_expire_with_options(
+ 	mpqueue_head_t          *queue,
+@@ -1028,6 +1109,15 @@
+ 			 */
+ 			uint64_t *ttdp = &current_processor()->timer_call_ttd;
+ 			*ttdp = call->tc_ttd;
++			if (func == (timer_call_func_t)thread_timer_expire && param0 != NULL) {
++				thread_t waiter = (thread_t)param0;
++				task_t owner = get_threadtask(waiter);
++				void *program = owner ? get_bsdtask_info(owner) : NULL;
++				t970_wake_note(1, waiter->thread_id, VM_KERNEL_UNSLIDE(waiter->wait_event), program ? task_pid(owner) : 0,
++				    program ? proc_name_address(program) : NULL);
++			} else {
++				t970_wake_note(2, VM_KERNEL_UNSLIDE(func) & 0x3fffffffffffffffull, 0, 0, NULL);
++			}
+ 			(*func)(param0, param1);
+ 			*ttdp = 0;
+ #if CONFIG_DTRACE
+diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
+--- a/bsd/kern/kern_event.c
++++ b/bsd/kern/kern_event.c
+@@ -1577,6 +1577,9 @@
+ /*
+  * filt_timerexpire - the timer callout routine
+  */
++extern void t970_wake_note(unsigned kind, uint64_t value, uint64_t where, int pid, const char *name);
++extern const char *proc_name_address(void *p);
++
+ static void
+ filt_timerexpire(void *knx, void *state_on_arm)
+ {
+@@ -1589,6 +1592,9 @@
+ 		// our f_event always would say FILTER_ACTIVE,
+ 		// so be leaner and just do it.
+ 		struct kqueue *kq = knote_get_kq(kn);
++		if (kq->kq_p) {
++			t970_wake_note(3, (uint64_t)proc_getpid(kq->kq_p), 0, proc_getpid(kq->kq_p), proc_name_address(kq->kq_p));
++		}
+ 		kqlock(kq);
+ 		knote_activate(kq, kn, FILTER_ACTIVE);
+ 		kqunlock(kq);

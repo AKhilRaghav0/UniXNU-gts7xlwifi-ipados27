@@ -1,0 +1,29 @@
+diff --git a/src/qbt_linux.c b/src/qbt_linux.c
+index 2f71f32..9978bb7 100644
+--- a/src/qbt_linux.c
++++ b/src/qbt_linux.c
+@@ -2,6 +2,9 @@
+ #include "qbt_linux.h"
+ #include "btqca.h"
+ #include <stdarg.h>
++#ifndef QBT_SOC_TYPE
++#define QBT_SOC_TYPE QCA_WCN7850 /* a board with another controller names it on the command line */
++#endif
+ /* Linux startup runs on the single owning wireless executor. The other
+  * adapters receive their hci_dev explicitly; allocation helpers use this scope. */
+ static struct qbt *startup_owner;
+@@ -95,12 +98,12 @@ int qbt_boot(struct qbt *q,uint32_t speed,const uint8_t address[6]) {
+     struct qbt_platform platform=q->ops;struct qbt_stats stats=q->stats;
+     memset(q,0,sizeof(*q));q->ops=platform;q->stats=stats;q->stats.tlv_sent=q->stats.tlv_acks=0;q->clock_on=true;q->info.baud=115200;q->info.state=1;
+     struct hci_dev h={.q=q,.dev={.q=q}};struct qca_btsoc_version version;
+-    int e=qca_read_soc_version(&h,&version,QCA_WCN7850);
++    int e=qca_read_soc_version(&h,&version,QBT_SOC_TYPE);
+     if(!e) {
+         q->info.product=version.product_id;q->info.soc=version.soc_id;q->info.rom=version.rom_ver;q->info.patch=version.patch_ver;
+         if(speed!=115200)e=set_speed(q,speed,baud);
+     }
+-    if(!e)e=qca_uart_setup(&h,baud,QCA_WCN7850,version,NULL,NULL);
++    if(!e)e=qca_uart_setup(&h,baud,QBT_SOC_TYPE,version,NULL,NULL);
+     if(!e) {
+         q->ibs=true;q->tx_state=QBT_ASLEEP;q->rx_awake=false;
+         bdaddr_t local;for(unsigned i=0;i<6;i++)local.b[i]=address[5-i];e=qca_set_bdaddr(&h,&local);

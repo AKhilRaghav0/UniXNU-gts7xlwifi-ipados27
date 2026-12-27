@@ -8,7 +8,10 @@ SMMU context and memory (NativeAdrenoGmuContext/Memory), the HFI kit (kits/Adren
 pipa-gpu=<mode>) drives these objects. No firmware is embedded here: the GMU, SQE and zap images are the board probe's
 (build-gop-legacy-display.py)."""
 import json, os, re, shutil, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import sys as _s; _s.path.insert(0, str(Path(__file__).resolve().parent))
+from kernel_target import TRIPLE  # noqa: E402  the kernel build's target (arm64e for iPadOS 27)
 ROOT = Path(__file__).resolve().parents[1]
 c_recipe = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/bsd_init.o.json').read_text().strip().rstrip(','))
 cxx_recipe = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
@@ -59,8 +62,12 @@ if not (PACKAGE / 'GpuFirmwareA650.c').is_file():
     raise SystemExit(f'{PACKAGE / "GpuFirmwareA650.c"} is missing: put a650_gmu.bin, a650_sqe.fw and a650_zap.mdt/.b0N from the '
                      'tablet in .cache/firmware/gpu and run scripts/gen-gpu-firmware-a650.py')
 sources += [PACKAGE / 'GpuProbe.cpp', PACKAGE / 'GpuFirmwareA650.c']
-objects = []
-for source in sources:
+IOS27 = os.environ.get('UNIXNU_XNU_ARCH') == 'arm64e'
+EXTRA27 = ['-DT970_IPADOS27=1', '-Wno-deprecated-volatile', '-Wno-deprecated-anon-enum-enum-conversion', '-Wno-missing-designated-field-initializers',
+           '-Wno-overloaded-virtual', '-Wno-deprecated-declarations'] if IOS27 else []
+
+
+def compile_one(source):
     recipe = c_recipe if source.suffix == '.c' else cxx_recipe
     obj = out / (source.stem + ('.kit.o' if source.suffix == '.c' else '.o'))
     command, i = [], 0
@@ -86,20 +93,25 @@ for source in sources:
                 # compiled it without -Werror); the kernel's record turns that into an error.
                 '-Wno-missing-field-initializers',
                 '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
-                '-Wno-unnecessary-virtual-specifier']
+                '-Wno-unnecessary-virtual-specifier', *EXTRA27]
     # Mode 12: the staged AGXAccelerator registers the IOAcceleratorES service that the original
     # Metal discovery needs (IOAcceleratorES -> MetalPluginName -> NSBundle -> the plugin).
     if source.name == 'GpuProbe.cpp':
         command.append('-DPIPA_GPU_ACCELERATOR=1')
     result = subprocess.run(command, cwd=recipe['directory'], capture_output=True, text=True)
-    if result.returncode:
-        sys.exit(str(source) + ':\n' + result.stderr[-2500:])
-    objects.append(obj)
+    return obj, (str(source) + ':\n' + '\n'.join(l for l in result.stderr.splitlines() if 'error:' in l)[:3000]) if result.returncode else None
+
+
+with ThreadPoolExecutor(6) as pool:
+    done = list(pool.map(compile_one, sources))
+if any(e for _, e in done):
+    sys.exit('\n'.join(e for _, e in done if e))
+objects = [o for o, _ in done]
 # gts7xlwifi: the GPU addon embedded in the kernel (package/T970GpuAddon.S), when the device repository holds one.
-ADDON = DEVICE / '.cache/firmware/gpu/gpu.addon'
+ADDON = DEVICE / ('.cache/firmware/gpu/gpu27.addon' if IOS27 else '.cache/firmware/gpu/gpu.addon')   # the plugin is arm64e on 27
 if ADDON.is_file():
     addon_obj = out / 'T970GpuAddon.o'
-    subprocess.run([c_recipe['arguments'][0], '-c', '--target=arm64-apple-ios17.0', '-DT970_GPU_ADDON="%s"' % ADDON,
+    subprocess.run([c_recipe['arguments'][0], '-c', '--target=' + TRIPLE, '-DT970_GPU_ADDON="%s"' % ADDON, *(['-DT970_IPADOS27=1'] if IOS27 else []),
                     '-o', str(addon_obj), str(PACKAGE / 'T970GpuAddon.S')], check=True)
     objects.append(addon_obj)
     print('PASS: GPU addon embedded (%d bytes)' % ADDON.stat().st_size)
@@ -114,7 +126,8 @@ print('PASS: %d NativeAdreno a650 objects archived' % len(objects))
 # (scripts/data/ioaccelerator-base-abi.json), and its initializer registration is stripped from
 # __mod_init_func so the board probe can run it after IOGPUFamily has loaded. build-xnu links
 # only libAdreno740.a, so it rides in the same archive.
-plan = json.loads(Path('scripts/data/ioaccelerator-base-abi.json').read_text())
+plan = json.loads((DEVICE / 'scripts/data/ioaccelerator-base-abi-24A446.json' if IOS27 else ROOT / 'scripts/data/ioaccelerator-base-abi.json').read_text())
+SLIDE = int(plan['collection_slide'], 16) if IOS27 else 0
 bindings = {
     '__ZN15IOAcceleratorESC2EPK11OSMetaClass': int(plan['protected_compatible_constructor_aliases'][0], 16),
     '__ZN15IOAcceleratorESD2Ev': int(plan['nondeleting_destructor'], 16),
@@ -140,14 +153,25 @@ while i < len(cxx_recipe['arguments']):
     i += 1
 command += ['-I', str(Path('.cache/xnu-work/osfmk')), '-I', str(CORE_DRIVERS / 'Adreno740'), '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
             '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator', '-Wno-reorder-init-list',
-            '-Wno-deprecated-enum-enum-conversion', '-Wno-overloaded-virtual']
+            '-Wno-deprecated-enum-enum-conversion', '-Wno-overloaded-virtual', *EXTRA27]
 result = subprocess.run(command, cwd=cxx_recipe['directory'], capture_output=True, text=True)
 if result.returncode:
     sys.exit('NativeAdrenoAccelerator.cpp:\n' + result.stderr[-2500:])
 asm = out / 'original-bindings.S'
-write_synced(asm, ''.join('.globl %s\n.set %s, %#x\n' % (name, name, address) for name, address in sorted(bindings.items())))
+if IOS27:
+    # The collection has a slide, and arm64e calls need a landing pad here: the functions go through one, the metaclass is an address.
+    # An address and a label of the same archive member would let the assembler fold the branch, so they are two objects.
+    adr = out / 'original-addresses.S'
+    write_synced(asm, '.text\n.p2align 2\n' + ''.join('.globl %s\n%s:\n bti c\n b %s.original\n' % (n, n, n) for n in sorted(bindings) if not n.endswith('gMetaClassE')))
+    write_synced(adr, ''.join('.globl %s\n.set %s, %#x\n' % ((n + ('' if n.endswith('gMetaClassE') else '.original'),) * 2 + (a + SLIDE,)) for n, a in sorted(bindings.items())))
+else:
+    write_synced(asm, ''.join('.globl %s\n.set %s, %#x\n' % (name, name, address) for name, address in sorted(bindings.items())))
 bind_obj = out / 'original-bindings.o'
-subprocess.run([compiler, '-c', '--target=arm64-apple-ios17.0', '-o', str(bind_obj), str(asm)], check=True)
+subprocess.run([compiler, '-c', '--target=' + TRIPLE, '-o', str(bind_obj), str(asm)], check=True)
+extra_binds = []
+if IOS27:
+    extra_binds = [out / 'original-addresses.o']
+    subprocess.run([compiler, '-c', '--target=' + TRIPLE, '-o', str(extra_binds[0]), str(adr)], check=True)
 late = out / 'NativeAdrenoAccelerator.late.o'
 
 
@@ -160,7 +184,7 @@ def tool(name):
 
 subprocess.run([tool('llvm-objcopy'), '--remove-section=__DATA,__mod_init_func',
                 '--globalize-symbol=__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp', str(accel_obj), str(late)], check=True)
-subprocess.run([tool('llvm-ar'), 'rcs', str(archive), str(late), str(bind_obj)], check=True)
+subprocess.run([tool('llvm-ar'), 'rcs', str(archive), str(late), str(bind_obj), *map(str, extra_binds)], check=True)
 print('PASS: staged accelerator appended, IOAcceleratorES bound to %s'
       % ', '.join('%#x' % address for _, address in sorted(bindings.items())))
 
@@ -168,7 +192,7 @@ print('PASS: staged accelerator appended, IOAcceleratorES bound to %s'
 nm = subprocess.run([shutil.which('llvm-nm') or 'nm', '-gP', archive], capture_output=True, text=True, check=True).stdout.splitlines()
 defined = {f.split()[0] for f in nm if len(f.split()) > 1 and f.split()[1] in 'TSDBC'}
 undefined = {f.split()[0] for f in nm if len(f.split()) > 1 and f.split()[1] == 'U'}
-missing = sorted(s for s in undefined - defined if re.search(r'NativeAdreno|native_adreno|ArmSmmu4K|AdrenoPM4|AdrenoHfi|AdrenoFirmware|A650Gmu|Sheng', s))
+missing = sorted(s for s in undefined - defined if s.startswith('_') and re.search(r'NativeAdreno|native_adreno|ArmSmmu4K|AdrenoPM4|AdrenoHfi|AdrenoFirmware|A650Gmu|Sheng', s))
 if missing:
     sys.exit('NativeAdreno symbols used but not built here: ' + ', '.join(missing))
 required = ('_NativeAdrenoGpuContextBringup', '_NativeAdrenoGpuContextBuffers', '_NativeAdrenoGpuContextVm', '_native_adreno_publish',

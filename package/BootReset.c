@@ -277,3 +277,223 @@ int boot_reset_watchdog(uint32_t deadline, char *text, unsigned cap) {
   snprintf(text, cap, "watchdog: not armed; kona has no Gunyah and the APSS watchdog protocol is not implemented (deadline %us)", deadline);
   return 1;
 }
+
+// gts7xlwifi: why the previous boot ended, read from the PM8150's own latched PON reason
+// registers (PPID 0x08 on SID 0, qpnp-power-on's register map). The PMIC records the cause of a
+// power-off or reset at power-on and keeps it across the restart, so these describe the boot
+// before this one -- the one that died.
+//
+// This is the first-order question no software-side check can answer. The kernel's own halt path
+// reports nothing ([halt] type 0 smc 0), the APSS watchdog reads disabled (en 0) from the first
+// log round to the last, and battery, charger, thermal, DRAM and timers are all clean right up to
+// the final slot. The cause is below the kernel, and the PMIC is the thing that acted.
+//
+// An earlier attempt at a PON dump was abandoned because the boot only lived ~200 ms past the
+// point where the log could write, and an unimplemented register costs SpmiPollLimit * 1 ms. That
+// constraint is gone: the boot now reaches 12 s with the log running the whole way. Only the six
+// registers that carry a reason are read, to keep even the worst case bounded.
+int boot_reset_pon_reason(char *text, unsigned cap)
+{
+  static const struct { unsigned addr; const char *name; } regs[] = {
+    {0x808, "pon"},      // PON_REASON1: what powered the part on
+    {0x80a, "warm"},     // WARM_RESET_REASON1
+    {0x80c, "poff"},     // POFF_REASON1
+    {0x80d, "poff2"},    // POFF_REASON2
+    {0x80e, "fault"},    // FAULT_REASON1: the one that names a hardware fault
+    {0x810, "s3"},       // S3_RESET_REASON
+  };
+  if (!text || cap < 64) return 1;
+  if (pon_ready(text, cap)) return 1;
+  IOLockLock(pon_lock);
+  unsigned at = (unsigned)snprintf(text, cap, "pon reason (previous boot):");
+  for (unsigned i = 0; i < sizeof regs / sizeof regs[0]; ++i) {
+    if (at + 20 >= cap) break;
+    uint8_t value = 0;
+    const int rc = pon_read(regs[i].addr, &value);
+    at += (unsigned)snprintf(text + at, cap - at, rc ? " %s=err%d" : " %s=%02x",
+                             regs[i].name, rc ? rc : (int)value);
+  }
+  IOLockUnlock(pon_lock);
+  return 0;
+}
+
+// gts7xlwifi: a compact dump of the Qualcomm IMEM window (qcom,msm-imem@146bf000, 4 KiB). Only the
+// non-zero words are listed, as offset:value -- most of the window is zero, and the cells that are
+// not are the ones TZ, the bootloader and the download-mode path write.
+//
+// This is where the search arrived. The PMIC's latched reason for the crash has PON_REASON1's
+// HARD_RESET bit set with FAULT_REASON1, POFF_REASON1/2 and WARM_RESET_REASON1 all zero: the PMIC
+// performed a hard reset and saw no fault and no power-off of its own, so something deasserted
+// PS_HOLD. The kernel's own halt path never ran ([halt] type 0 smc 0), the APSS watchdog is disabled,
+// and the apps SMMU reports no global fault. That points at the secure world, and TZ records why it
+// reset here rather than anywhere the non-secure kernel can see.
+//
+// Read-only, called once per boot. Comparing this between a clean boot and a crash boot is the point:
+// a cell that only differs after a crash names the path that took the part down.
+int boot_reset_imem_dump(char *text, unsigned cap)
+{
+  if (!text || cap < 64) return 1;
+  volatile uint32_t *imem = map_imem();
+  if (!imem) {
+    snprintf(text, cap, "imem: map refused");
+    return 1;
+  }
+  // 0xffffffff is as uninteresting as 0 here: most of the window reads back all-ones on this board,
+  // which swamped the first dump and truncated it before reaching restart_reason@65c.
+  unsigned at = (unsigned)snprintf(text, cap, "imem set:");
+  unsigned shown = 0, skipped = 0;
+  for (unsigned word = 0; word < BR_IMEM_WINDOW / 4; ++word) {
+    const uint32_t value = imem[word];
+    if (!value || value == 0xffffffffu) continue;
+    if (at + 20 < cap) {
+      at += (unsigned)snprintf(text + at, cap - at, " %03x:%08x", word * 4, value);
+      ++shown;
+    } else {
+      ++skipped;
+    }
+  }
+  if (!shown) at += (unsigned)snprintf(text + at, cap - at, " none");
+  if (skipped && at + 12 < cap) (void)snprintf(text + at, cap - at, " +%u more", skipped);
+  ml_io_unmap((vm_offset_t)imem, ImemSize);
+  return 0;
+}
+
+// The Qualcomm memory-dump table, walked two levels deep.
+//
+// Why: after the gts7xlwifi crash (a hard reset ~1 s past native_owner_data_prepare, at
+// procs=1) every party that could own a reset reads clean -- XNU's halt path
+// ([halt] type 0 smc 0), the APSS watchdog ([wdt] en 0), the PMIC's fault and power-off
+// registers (fault=00 poff=00 warm=00), the apps SMMU ([smmu] gfsr 0), and both of IMEM's
+// reason cells (restart_reason@65c and Samsung's upload_cause@66c, verified empty against
+// this board's own devicetree). PON_REASON1 = 0x03 still has HARD_RESET set, so PS_HOLD
+// was dropped by someone. That leaves the secure world, and this table is the only place
+// it leaves a trace: its entries register the regions where TZ and the hardware write CPU
+// context when they take the part down.
+//
+// Layout, from include/soc/qcom/memory_dump.h:
+//   struct msm_dump_table { u32 version; u32 num_entries; struct msm_dump_entry entries[]; }
+//   struct msm_dump_entry { u32 id; char name[32]; u32 type; u64 addr; }   // 48 bytes
+// The table IMEM points at is the top level: its entries are themselves tables
+// (MSM_DUMP_TABLE_APPS = 0, MSM_DUMP_TABLE_TZ = 1) whose entries are MSM_DUMP_TYPE_DATA
+// pointers to struct msm_dump_data regions. One level of recursion reaches those.
+//
+// Read-only, called once per boot, nothing is written anywhere.
+//
+// Two caveats worth knowing before trusting the output. The window is mapped VM_WIMG_IO
+// like every other probe here, so if XNU also has this page mapped cacheable the read can
+// return stale bytes; and 0x9f120000 is not inside any of the reserved ranges this board
+// reports in /proc/iomem (e3c00000-ffbfffff, 100000000-10acfffff, 1e4c00000-1e59fffff),
+// so XNU may have reused the page outright. Either way the version and num_entries fields
+// say which: a count past MAX_NUM_ENTRIES is garbage and is printed, not walked.
+enum {DumpVersion2 = 0x00200000, DumpTypeData = 0, DumpTypeTable = 1,
+      DumpEntryBytes = 48, DumpMapBytes = 0x8000, DumpMaxEntries = 0x120,
+      DumpTopShown = 8, DumpSubShown = 12};
+enum {ImemMemDumpTable = 0x10};
+
+// The first version of this probe validated num_entries but not the entry addresses, and
+// handed ml_io_map_unmappable whatever 64-bit word the table held. The table is not in a
+// reserved range, so a reused page is enough to make those words garbage -- and the probe
+// runs before the log writer's first round, so the boot died with nothing written at all
+// and the previous boot's log still in place. Every address now has to be real DRAM first.
+// SM8250 DRAM starts at 0x80000000 and this board ends at 0x200000000 (t970-dram-end).
+#define DUMP_ADDR_OK(a) ((a) >= 0x80000000ull && (a) < 0x200000000ull && !((a) & 3))
+
+// snprintf returns the length it wanted, not the length it wrote, so every append clamps.
+#define DUMP_CAT(...) do {                                                      \
+    if (at + 1 >= cap) break;                                                   \
+    const int wrote = snprintf(text + at, cap - at, __VA_ARGS__);               \
+    if (wrote < 0) break;                                                       \
+    at = ((unsigned)wrote >= cap - at) ? cap - 1 : at + (unsigned)wrote;        \
+  } while (0)
+
+// The window is VM_WIMG_IO: keep every access aligned, explicit and 32 bits wide.
+static uint64_t dump_rd64(volatile uint8_t *at_, unsigned off) {
+  const uint32_t lo = *(volatile uint32_t *)(at_ + off);
+  const uint32_t hi = *(volatile uint32_t *)(at_ + off + 4);
+  return ((uint64_t)hi << 32) | lo;
+}
+
+int boot_reset_dump_table(char *text, unsigned cap)
+{
+  if (!text || cap < 96) return 1;
+  unsigned at = 0;
+  // t970-dump-table=1 reads the top level only and maps nothing it found there; =2 also
+  // follows sub-tables. Staged on purpose: level 1 cannot be killed by a bad entry address,
+  // so it is safe to learn the header and the top entries before trusting any of them.
+  uint32_t depth = 1;
+  PE_parse_boot_argn("t970-dump-table", &depth, sizeof depth);
+
+  volatile uint32_t *imem = map_imem();
+  if (!imem) {
+    snprintf(text, cap, "dumptbl: imem map refused");
+    return 1;
+  }
+  const uint64_t root = ((uint64_t)imem[(ImemMemDumpTable + 4) / 4] << 32) |
+                        imem[ImemMemDumpTable / 4];
+  ml_io_unmap((vm_offset_t)imem, ImemSize);
+
+  if (!DUMP_ADDR_OK(root)) {
+    snprintf(text, cap, "dumptbl: mem_dump_table = %llx, not usable DRAM, not walked", root);
+    return 1;
+  }
+
+  volatile uint8_t *top =
+      (volatile uint8_t *)ml_io_map_unmappable((vm_offset_t)root, DumpMapBytes, 7);
+  if (!top) {
+    snprintf(text, cap, "dumptbl @%llx: map refused", root);
+    return 1;
+  }
+
+  const uint32_t version = *(volatile uint32_t *)top;
+  const uint32_t count = *(volatile uint32_t *)(top + 4);
+  DUMP_CAT("dumptbl @%llx v%x n%u", root, version, count);
+  if (version != DumpVersion2) DUMP_CAT(" (want v%x)", DumpVersion2);
+
+  unsigned shown = count > DumpTopShown ? DumpTopShown : count;
+  if (count > DumpMaxEntries) {              // not a table; say so rather than walk garbage
+    shown = 0;
+    DUMP_CAT(" -- count past max %x, not walked", DumpMaxEntries);
+  }
+
+  for (unsigned i = 0; i < shown && at + 48 < cap; ++i) {
+    volatile uint8_t *entry = top + 8 + i * DumpEntryBytes;
+    const uint32_t id = *(volatile uint32_t *)entry;
+    const uint32_t type = *(volatile uint32_t *)(entry + 36);
+    const uint64_t addr = dump_rd64(entry, 40);
+    DUMP_CAT(" | id%x t%u @%llx", id, type, addr);
+    if (type != DumpTypeTable) continue;
+    if (!DUMP_ADDR_OK(addr)) {
+      DUMP_CAT(" (bad addr, not followed)");
+      continue;
+    }
+    if (depth < 2) continue;
+
+    // Never map a second time. The sub-table on this board sits at root + 0x908, i.e. inside
+    // the window already mapped above, and asking ml_io_map_unmappable for a physical range
+    // that overlaps a live io_submap mapping killed the boot outright -- twice, before the log
+    // writer's first round, so it reported nothing and the previous boot's log stayed in the
+    // window. Reach it by offset instead, and refuse anything the window does not cover.
+    if (addr < root || addr + 8 + DumpEntryBytes > root + DumpMapBytes) {
+      DUMP_CAT(" (outside the mapped window, not followed)");
+      continue;
+    }
+    volatile uint8_t *sub = top + (addr - root);
+    const uint32_t subversion = *(volatile uint32_t *)sub;
+    const uint32_t subcount = *(volatile uint32_t *)(sub + 4);
+    DUMP_CAT(" {v%x n%u", subversion, subcount);
+    unsigned subshown = subcount > DumpSubShown ? DumpSubShown : subcount;
+    if (subcount > DumpMaxEntries) subshown = 0;
+    for (unsigned j = 0; j < subshown && at + 28 < cap; ++j) {
+      volatile uint8_t *subentry = sub + 8 + j * DumpEntryBytes;
+      if (subentry + DumpEntryBytes > top + DumpMapBytes) { DUMP_CAT(" ..cut"); break; }
+      DUMP_CAT(" %x/%u@%llx", *(volatile uint32_t *)subentry,
+               *(volatile uint32_t *)(subentry + 36), dump_rd64(subentry, 40));
+    }
+    if (subshown < subcount) DUMP_CAT(" +%u", subcount - subshown);
+    DUMP_CAT("}");
+  }
+  if (shown < count) DUMP_CAT(" +%u more", count - shown);
+
+  ml_io_unmap((vm_offset_t)top, DumpMapBytes);
+  return 0;
+}

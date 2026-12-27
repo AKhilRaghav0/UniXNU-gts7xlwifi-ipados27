@@ -10,6 +10,8 @@ reads is linked from the IPSW cache of the unixnu driver.
 import hashlib
 import json
 from pathlib import Path
+import sys as _s; _s.path.insert(0, str(Path(__file__).resolve().parent))
+from kernel_target import TRIPLE  # noqa: E402  the kernel build's target (arm64e for iPadOS 27)
 import struct
 import subprocess
 import sys
@@ -39,7 +41,7 @@ if not reference.is_file():
     stub.write_text('// No reference kernel yet: the bridge needs one, so the first kernel links without it.\n'
                     'void sheng_pmgr_run(void);\nvoid sheng_pmgr_run(void)\n{\n}\n')
     # No iPhoneOS SDK on this host (Command Line Tools only); the stub needs no headers.
-    run(['clang', '-target', 'arm64-apple-ios17.0', '-mkernel', '-ffreestanding', '-Os',
+    run(['clang', '-target', TRIPLE, '-mkernel', '-ffreestanding', '-Os',
          '-c', stub, '-o', OUT / 'FirstPassStub.o'])
     (OUT / 'libShengPlatformPower.a').unlink(missing_ok=True)
     run(['xcrun', 'ar', 'rcs', OUT / 'libShengPlatformPower.a', OUT / 'FirstPassStub.o'])
@@ -155,7 +157,7 @@ bindings.update({'_sheng_original_pmgr_nub_create': 0xfffffff004a22568,
 asm = OUT / 'original-bindings.S'
 asm.write_text(''.join(f'.globl {name}\n.set {name}, {va:#x}\n' for name, va in bindings.items()))
 # Absolute symbol definitions only: no SDK needed (this host has Command Line Tools, no iPhoneOS SDK).
-run(['clang', '-target', 'arm64-apple-ios17.0', '-c', asm, '-o', OUT / 'original-bindings.o'])
+run(['clang', '-target', TRIPLE, '-c', asm, '-o', OUT / 'original-bindings.o'])
 late = OUT / 'ShengPlatformPower.late.o'
 run(['llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_ShengPlatformPower.cpp', obj, late])

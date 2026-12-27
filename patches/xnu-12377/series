@@ -1,0 +1,82 @@
+# iPadOS 27 bring-up and no-PAC patches of UniXNU-apollo (Mi 10T, same SoC), copied unchanged. Not taken: the Wi-Fi and
+# Bluetooth service mounts (later) and AppSync (it disables the signature check of installed apps; not wanted).
+apollo/sheng/zzye-sheng-cpu-idle.patch
+apollo/sheng/zzyf-sheng-amp.patch
+apollo/sheng/zzyd-sheng-audio-addon-mount.patch
+apollo/sheng/source-storage-runtime.patch
+apollo/sheng/zzzz-sheng-ipados27-bringup.patch
+apollo/sheng/vmwait-dyld-pager-source-release.patch
+apollo/sheng/zzzzzz-sheng-latency-trace.patch
+apollo/sheng/zzzzzzzz-sheng-exit-latency.patch
+apollo/sheng/zzzzzzzzz-sheng-unnest-trace.patch
+apollo/sheng/sheng-wifi-association-event.patch
+apollo/sheng/sheng-main-thread-profile.patch
+apollo/sheng/sheng-cache-input-diagnostic.patch
+apollo/sheng/sheng-bluetooth-exit-diagnostic.patch
+apollo/sheng/zzzzzzzzzz-sheng-sigp-reinit-assert.patch
+apollo/sheng/zzzzzzzzzzz-sheng-edge-matrix.patch
+apollo/nopac-upstream-clang-ptrauth-null.patch
+apollo/nopac-native-keys.patch
+apollo/apollo-bootlog.patch
+apollo/nopac-emulate.patch
+apollo/nopac-user-text.patch
+apollo/apollo-board-hooks.patch
+apollo/apollo-lockdown-trace.patch
+apollo/apollo-root-discovery-trace.patch
+apollo/apollo-owner-root-policy.patch
+apollo/apollo-exec-trace.patch
+apollo/apollo-owner-cache.patch
+apollo/apollo-owner-cache-carrier.patch
+apollo/apollo-graphics-exit.patch
+apollo/apollo-display-method-trace.patch
+apollo/apollo-render-discovery-trace.patch
+apollo/apollo-lsd-jetsam.patch
+apollo/apollo-nopac-shared-cache.patch
+apollo/apollo-debug-ack.patch
+apollo/apollo-sb-log.patch
+apollo/apollo-sigp-race.patch
+apollo/apollo-bindfs-authorized.patch
+apollo/apollo-sampler.patch
+apollo/apollo-nopac-stubs.patch
+apollo/apollo-hot-paths.patch
+apollo/apollo-signature-once.patch
+apollo/apollo-signature-storage.patch
+# gts7xlwifi patches for xnu-12377 (iPadOS 27), after the no-PAC and iOS 27 patches. Left out for now:
+#   t970-union-statfs-fsid.patch: in arch series
+#   t970-three-clusters.patch: later
+#   t970-memory-outside.patch: later
+#   t970-wifi-service-mount.patch: later
+t970-ufs-data-mount.patch
+t970-dram-extend.patch
+t970-dram-holes.patch
+t970-gpu-addon-embedded.patch
+t970-qcom-usb-debug-console.patch
+t970-qcom-usb-debug-worker.patch
+t970-ui-trace.patch
+t970-migrate-once.patch
+t970-text-repage.patch
+t970-mgcache-once.patch
+t970-sandbox-grant-entitlement.patch
+t970-shutdown-failsafe.patch
+t970-audio-addon-mount.patch
+t970-union-ro-create.patch
+t970-12377-fixes.patch
+t970-shutdown-readonly-system.patch
+t970-bootdata-keep-addon.patch
+t970-vmm-render.patch
+t970-wifi-service-mount.patch
+
+# Launch constraint skipped for the board's own Wi-Fi and Bluetooth programs only
+t970-own-service-launch.patch
+
+# WebKit and other SystemOS programs seen through two bindfs layers keep their volume's authorization
+t970-bindfs-nested-authorized.patch
+
+# Counts whose timers wake the cores, for the board log
+t970-wake-counter.patch
+
+# Where a program crashed, in the kernel log
+t970-crash-where.patch
+
+# The screen may go off, the system stays awake
+t970-no-system-sleep.patch

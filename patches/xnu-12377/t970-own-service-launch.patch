@@ -1,0 +1,54 @@
+diff --git a/security/mac_process.c b/security/mac_process.c
+--- a/security/mac_process.c
++++ b/security/mac_process.c
+@@ -77,6 +77,7 @@
+ #include <mach/mach_types.h>
+ #include <kern/task.h>
+ #include <kern/zalloc.h>
++#include <pexpert/pexpert.h>
+ #include <pexpert/pexpert.h>
+ 
+ #include <os/hash.h>
+@@ -915,9 +916,42 @@
+ // entry are valid: the constraint category of an owner or cryptex binary is not the platform one. The original release
+ // AMFI ignores its own amfi_* boot arguments, so the check is cleared here when the board asks for it. An option of the
+ // instrumented board only: the boot argument, not the default, decides.
++/* gts7xlwifi: the board's own Wi-Fi and Bluetooth programs come from its service mounts, not from the sealed system volume, so AMFI
++ * refuses to launch them ("Constraint not matched") although the trust cache lists them. Only these three exact paths, and only while
++ * their boot argument mounts them, skip the launch constraint. Code signing and the trust cache still decide whether they run. */
++static bool
++t970_own_service(struct image_params *imgp)
++{
++	static const struct { const char *path, *argument; } own[] = {
++		{"/usr/libexec/unixnu-wpa_supplicant", "t970-wifi-svc"},
++		{"/usr/sbin/bluetoothd", "t970-bt"},
++		{"/usr/sbin/BlueTool", "t970-bt"},
++	};
++	uint32_t on = 0;
++	bool match = false;
++	int length = MAXPATHLEN;
++
++	if (imgp == NULL || imgp->ip_vp == NULLVP ||
++	    (!PE_parse_boot_argn("t970-wifi-svc", &on, sizeof(on)) && !PE_parse_boot_argn("t970-bt", &on, sizeof(on)))) {
++		return false;
++	}
++	char *path = zalloc(ZV_NAMEI);
++	if (vn_getpath(imgp->ip_vp, path, &length) == 0) {
++		for (size_t i = 0; i < sizeof(own) / sizeof(own[0]) && !match; i++) {
++			on = 0;
++			match = strcmp(path, own[i].path) == 0 && PE_parse_boot_argn(own[i].argument, &on, sizeof(on)) && on != 0;
++		}
++	}
++	zfree(ZV_NAMEI, path);
++	return match;
++}
++
+ int
+ mac_proc_check_launch_constraints(proc_t curp, struct image_params *imgp, os_reason_t *reasonp)
+ {
++	if (t970_own_service(imgp)) {
++		return 0;
++	}
+ 	uint32_t skip = 0;
+ 	if (PE_parse_boot_argn("no-lc", &skip, sizeof(skip)) && skip != 0) {
+ 		return 0;

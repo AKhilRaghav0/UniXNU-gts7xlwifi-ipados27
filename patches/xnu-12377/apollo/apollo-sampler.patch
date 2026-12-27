@@ -1,0 +1,98 @@
+--- a/osfmk/arm/rtclock.c	2026-12-25 01:50:28.040564339 -0600
++++ b/osfmk/arm/rtclock.c	2026-12-25 01:50:28.072920655 -0600
+@@ -319,6 +319,55 @@
+ /*
+  * Real-time clock device interrupt.
+  */
++/*
++ * apollo: where busy cores are when their timer fires. A reservoir of the samples since the last take: the interrupted pc and, for
++ * the kernel, its link register and the return addresses above it (a program: link register, shared library slide). Read by package/gpu/A650Service.cpp for the boot log.
++ */
++#define APOLLO_SAMPLES 320
++struct apollo_sample { uint32_t pid; uint16_t user, core; uint64_t pc[5]; };        /* core: cpu | priority << 8 */
++struct apollo_sample apollo_samples[APOLLO_SAMPLES];
++uint32_t apollo_sample_seen, apollo_sample_user, apollo_sample_idle;
++extern int proc_selfpid(void);
++
++static void
++apollo_sample_take(struct arm_saved_state *regs, unsigned int user_mode)
++{
++	thread_t thread = current_thread();
++	uint32_t seen, slot;
++	struct apollo_sample *sample;
++
++	if (thread->options & TH_OPT_IDLE_THREAD) {
++		os_atomic_inc(&apollo_sample_idle, relaxed);
++		return;
++	}
++	if (user_mode) {
++		os_atomic_inc(&apollo_sample_user, relaxed);
++	}
++	seen = os_atomic_inc_orig(&apollo_sample_seen, relaxed);
++	slot = seen < APOLLO_SAMPLES ? seen : (uint32_t)(mach_absolute_time() * 2654435761ull >> 7) % (seen + 1);
++	if (slot >= APOLLO_SAMPLES) {
++		return;
++	}
++	sample = &apollo_samples[slot];
++	sample->pid = (uint32_t)proc_selfpid();
++	sample->user = user_mode != 0;
++	sample->core = (uint16_t)(cpu_number() | thread->sched_pri << 8);
++	sample->pc[0] = get_saved_state_pc(regs);
++	sample->pc[1] = get_saved_state_lr(regs);
++	sample->pc[2] = sample->pc[3] = sample->pc[4] = 0;
++	if (user_mode) {
++		sample->pc[2] = current_task()->task_shared_region_slide;
++	}
++	if (!user_mode) {
++		uint64_t frame = get_saved_state_fp(regs), low = thread->kernel_stack, high = low + kernel_stack_size;
++
++		for (int i = 2; i < 5 && low != 0 && !(frame & 7) && frame >= low && frame + 16 <= high; i++) {
++			sample->pc[i] = ((uint64_t *)frame)[1];
++			frame = ((uint64_t *)frame)[0];
++		}
++	}
++}
++
+ void
+ rtclock_intr(__unused unsigned int is_user_context)
+ {
+@@ -358,6 +407,9 @@
+ 		pc = 0;
+ 		user_mode = 0;
+ 	}
++	if (regs != NULL) {
++		apollo_sample_take(regs, user_mode);
++	}
+ 	if (abstime >= cdp->rtcPop) {
+ 		/* Log the interrupt service latency (-ve value expected by tool) */
+ 		KDBG_RELEASE(DECR_TRAP_LATENCY | DBG_FUNC_NONE,
+--- a/osfmk/arm64/sleh.c	2026-12-25 01:50:28.040662004 -0600
++++ b/osfmk/arm64/sleh.c	2026-12-25 01:50:28.043507878 -0600
+@@ -3282,6 +3282,27 @@
+ 	vm_offset_t kstackptr = (vm_offset_t)thread->machine.kstackptr;
+ 	kernel_stack_bottom = round_page(kstackptr) - KERNEL_STACK_SIZE;
+ 
++	/* apollo: whose stack and the calls on it, before the register dump (which can end early). */
++	{
++		uint64_t frame[2], at = get_saved_state_fp(&context->ss);
++		char line[400];
++		int n = scnprintf(line, sizeof(line), "Apollo stack: thread=%llu sp=0x%lx bottom=0x%lx calls", thread->thread_id,
++		    (unsigned long)sp, (unsigned long)kernel_stack_bottom);
++
++		for (int i = 0; i < 40 && !(at & 7) && at >= kernel_stack_bottom && at + 16 <= kstackptr; i++) {
++			if (ml_nofault_copy((vm_offset_t)at, (vm_offset_t)frame, 16) != 16 || frame[0] <= at) {
++				break;
++			}
++			n += scnprintf(line + n, sizeof(line) - n, " %x/%u", (uint32_t)VM_KERNEL_UNSLIDE(frame[1]), (uint32_t)(frame[0] - at));
++			at = frame[0];
++			if (n > (int)sizeof(line) - 24) {
++				bootlog_stage(line);
++				n = scnprintf(line, sizeof(line), "Apollo stack: more");
++			}
++		}
++		bootlog_stage(line);
++	}
++
+ 	if ((sp < kernel_stack_bottom) && (sp >= (kernel_stack_bottom - PAGE_SIZE))) {
+ 		panic_with_thread_kernel_state("Invalid kernel stack pointer (probable overflow).", &context->ss);
+ 	}

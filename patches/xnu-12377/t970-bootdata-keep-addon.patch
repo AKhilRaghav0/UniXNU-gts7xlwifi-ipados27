@@ -1,0 +1,43 @@
+--- a/osfmk/arm64/arm_vm_init.c	2026-12-26 19:09:49
++++ b/osfmk/arm64/arm_vm_init.c	2026-12-26 19:09:49
+@@ -258,6 +258,22 @@
+ 
+ SECURITY_READ_ONLY_LATE(vm_offset_t)          segBOOTDATAB;
+ SECURITY_READ_ONLY_LATE(unsigned long)        segSizeBOOTDATA;
++
++/*
++ * gts7xlwifi: the embedded GPU addon (package/T970GpuAddon.S) is the page-aligned tail of __BOOTDATA, the one segment besides
++ * __KLDDATA that the fileset layout may place outside the original collection's holes. It is read long after boot, so only the
++ * part before it is given back.
++ */
++extern const char t970_gpu_addon_data[] __attribute__((weak_import));
++static unsigned long
++t970_bootdata_free_size(void)
++{
++	const vm_offset_t addon = (vm_offset_t)t970_gpu_addon_data;
++	if (addon > segBOOTDATAB && addon < segBOOTDATAB + segSizeBOOTDATA && !(addon & PAGE_MASK)) {
++		return addon - segBOOTDATAB;
++	}
++	return segSizeBOOTDATA;
++}
+ extern vm_offset_t                            intstack_low_guard;
+ extern vm_offset_t                            intstack_high_guard;
+ extern vm_offset_t                            excepstack_high_guard;
+@@ -1742,7 +1758,7 @@
+ 	arm64_replace_bootstack(&BootCpuData);
+ 	bootlog_stage("vm_finalize: replace boot stack returned");
+ 	bootlog_stage("vm_finalize: free BOOTDATA");
+-	ml_static_mfree(phystokv(segBOOTDATAB - gVirtBase + gPhysBase), segSizeBOOTDATA);
++	ml_static_mfree(phystokv(segBOOTDATAB - gVirtBase + gPhysBase), t970_bootdata_free_size());
+ 	bootlog_stage("vm_finalize: free BOOTDATA returned");
+ 
+ #if __ARM_KERNEL_PROTECT__
+@@ -1764,7 +1780,7 @@
+ 		*pte = ARM_PTE_EMPTY;
+ 	}
+ 	/* Clear the original stack mappings; these pages should be mapped through ptov_table. */
+-	for (vm_offset_t va = segBOOTDATAB; va < (segBOOTDATAB + segSizeBOOTDATA); va += ARM_PGBYTES) {
++	for (vm_offset_t va = segBOOTDATAB; va < (segBOOTDATAB + t970_bootdata_free_size()); va += ARM_PGBYTES) {
+ 		pt_entry_t *pte = arm_kva_to_pte(va);
+ 		*pte = ARM_PTE_EMPTY;
+ 	}

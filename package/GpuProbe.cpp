@@ -185,7 +185,7 @@ void rowsBasic(const gpb_result &r) {
 
 // The command DB, copied with aligned 32-bit reads (it is mapped as device memory), and the lookups mode 7 builds from:
 // gfx.lvl, mx.lvl, cx.lvl, gmxc.lvl, SH0, MC0, ACV, CN0.
-alignas(8) uint8_t gCmdDb[GPB_CMD_DB_BYTES];
+uint8_t *gCmdDb;   // allocated by commandDb(): 128 KiB of __DATA do not fit iPadOS 27's collection
 gpb_cmd_db_entry gDbFound[8];
 int gDbRc[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
 void commandDb() {
@@ -197,6 +197,8 @@ void commandDb() {
         memory->release();
     }
     if (!map) {snprintf(native_gpu_rows[kRowDbArc], sizeof native_gpu_rows[0], "CMDDB nomap"); changed(); return;}
+    if (!gCmdDb) gCmdDb = static_cast<uint8_t *>(IOMallocZeroData(GPB_CMD_DB_BYTES));
+    if (!gCmdDb) {snprintf(native_gpu_rows[kRowDbArc], sizeof native_gpu_rows[0], "CMDDB no memory"); changed(); return;}
     const volatile uint32_t *src = reinterpret_cast<const volatile uint32_t *>(map->getVirtualAddress());
     for (uint32_t i = 0; i < GPB_CMD_DB_BYTES / 4; ++i) {
         uint32_t v = src[i];
@@ -205,7 +207,7 @@ void commandDb() {
     static const char *const names[8] = {"gfx.lvl", "mx.lvl", "cx.lvl", "gmxc.lvl", "SH0", "MC0", "ACV", "CN0"};
     gpb_cmd_db_entry *found = gDbFound;
     int *rc = gDbRc;
-    for (unsigned i = 0; i < 8; ++i) rc[i] = gpb_cmd_db_find(gCmdDb, sizeof gCmdDb, names[i], &found[i]);
+    for (unsigned i = 0; i < 8; ++i) rc[i] = gpb_cmd_db_find(gCmdDb, size_t(GPB_CMD_DB_BYTES), names[i], &found[i]);
     // Row 8: version, magic and the ARC entries; row 9: the BCM entries. Each as name:address/aux bytes, or name:status.
     for (unsigned half = 0; half < 2; ++half) {
         char *row = native_gpu_rows[kRowDbArc + half];
@@ -514,8 +516,8 @@ void rpmhVoteDdrUnlocked() {
     // (Settings > About's storage scan, a GPU allocation burst) ended in TZBSP_ERR_FATAL_NOC_ERROR with the AOP turning MMNOC on at
     // the fault. MM0 is the mmss NoC (display, GPU path), SN0 the system NoC (UFS); both are keepalive BCMs in Linux's sm8250.c.
     gpb_cmd_db_entry mm0 = {}, sn0 = {};
-    const bool haveMm0 = gpb_cmd_db_find(gCmdDb, sizeof gCmdDb, "MM0", &mm0) == 0 && mm0.address;
-    const bool haveSn0 = gpb_cmd_db_find(gCmdDb, sizeof gCmdDb, "SN0", &sn0) == 0 && sn0.address;
+    const bool haveMm0 = gCmdDb && gpb_cmd_db_find(gCmdDb, size_t(GPB_CMD_DB_BYTES), "MM0", &mm0) == 0 && mm0.address;
+    const bool haveSn0 = gCmdDb && gpb_cmd_db_find(gCmdDb, size_t(GPB_CMD_DB_BYTES), "SN0", &sn0) == 0 && sn0.address;
     uint32_t addrs[5] = {mc0, sh0, acv}, datas[5] = {top, top, acvOn};
     unsigned cmds = 3;
     if (haveMm0) {addrs[cmds] = mm0.address; datas[cmds++] = top;}
@@ -605,9 +607,14 @@ uint64_t naNow(void *) {uint64_t us = 0; gmuNow(nullptr, &us); return us;}
 // 100 us, whichever is first; before that, or where it may not block, it spins 20 us (UniXNU-tb128fu, sheng int-143).
 volatile bool gIrqAttached;
 volatile uint32_t gIrqCount, gIrqSeen, gIrqLast, gIrqRepeat, gIrqMasked;
+// When each of the newest 64 submissions ended: fence, then us on the submission clock (naNow), taken in the GPU interrupt. The fence is
+// CP_SCRATCH(2), which every submission's end writes. NativeAdrenoSubmit::release reads them; no command the GPU runs changes.
+extern "C" {volatile uint64_t native_t970_gpu_done[64][2];}
+// The GPU core's real clock in kHz over the last beat (RBBM_PERFCTR_CP_0 counts every core cycle, hw_init selects it), 0 unknown.
+extern "C" {volatile uint32_t native_t970_gpu_khz;}
 int naIdle(void *) {
     if (gIrqAttached && ml_get_interrupts_enabled() && !ml_at_interrupt_context() && get_preemption_level() == 0) {
-        assert_wait_timeout(event_t(&gIrqCount), THREAD_UNINT, 100, NSEC_PER_USEC);
+        assert_wait_timeout(event_t(&gIrqCount), THREAD_UNINT, 300, NSEC_PER_USEC);   // the interrupt ends it; the time is only for a missed one
         thread_block(THREAD_CONTINUE_NULL);
         native_gpu_idle_sleeps = native_gpu_idle_sleeps + 1;
     } else {
@@ -1137,6 +1144,11 @@ bool leaveSecure() {
 void gpuIrq(void *) {
     const uint32_t status = gpuRead(0x201);
     if (status) gw(0x37, status);
+    if (status & (1u << 20)) {   // CP_CACHE_FLUSH_TS: a submission's fence
+        const uint32_t fence = gpuRead(0x885);
+        volatile uint64_t *done = native_t970_gpu_done[fence & 63];
+        if (done[0] != fence) {done[1] = naNow(nullptr); __asm__ volatile("dmb ish" ::: "memory"); done[0] = fence;}
+    }
     gIrqRepeat = (status == gIrqLast && !(status & (1u << 20))) ? gIrqRepeat + 1 : 0;
     gIrqLast = status;
     gIrqSeen = gIrqSeen | status;
@@ -1188,6 +1200,108 @@ void publishRow(const char *what) {
     changed();
 }
 
+// IO coherence (gpu-coherent, default 1), before any client, from UniXNU-sheng (GpuPowerProbe.cpp coherenceProbe). Linux and Samsung's kgsl
+// list the A650 as IO coherent too (from memory, so the proof below decides, not the list). A page of kernel memory is mapped for the GPU
+// write-back inner shareable and both directions are proved against DRAM:
+//   read:  the CPU stores new values over lines DRAM still holds old, the GPU copies the page, and the copy in DRAM must be the new values;
+//   write: the CPU keeps clean lines of a page, the GPU copies other values over it, and plain cached loads must return the GPU's values.
+// Only both turn native_adreno_io_coherent on; imported surfaces are then no longer cleaned and invalidated around every submission (run6:
+// 35.9 million passes, 178 GiB and 13.2 s of CPU in 620 s). Row: H d<dirty lines of 64> a<attempts> r<GPU read new>/<old> w<CPU saw>/<DRAM> -> on/off
+extern "C" volatile uint32_t native_adreno_io_coherent __attribute__((weak));
+extern "C" {char native_gpu_coherence_row[120]; uint32_t native_gpu_coherence[8];}
+unsigned gCoherenceAttempts;
+bool dramPage(uint64_t pa, uint32_t *out) {
+    const uint64_t pageMask = uint64_t(PAGE_SIZE) - 1u;
+    const vm_offset_t page = ml_io_map_unmappable(vm_offset_t(pa & ~pageMask), PAGE_SIZE, 0x7 /* VM_WIMG_IO */);
+    if (!page) return false;
+    const volatile uint32_t *src = reinterpret_cast<const volatile uint32_t *>(page + vm_offset_t(pa & pageMask));
+    for (unsigned i = 0; i < 1024; ++i) out[i] = src[i];
+    ml_io_unmap(page, PAGE_SIZE);
+    return true;
+}
+bool cpFence(const uint32_t *words, size_t count) {
+    uint32_t fence = 0, seen = 0;
+    return !gRing->submit(words, count, &fence) && !gRing->wait(fence, &gClock, 200000, &seen);
+}
+bool gpuCopyPage(uint64_t src, uint64_t dst) {
+    uint32_t words[8] = {};
+    if (AdrenoPM4Type7(0x75, 5, &words[0]) != AdrenoPM4Success || AdrenoPM4Type7(0x12, 0, &words[6]) != AdrenoPM4Success) return false;
+    words[1] = 1024; words[2] = uint32_t(src); words[3] = uint32_t(src >> 32); words[4] = uint32_t(dst); words[5] = uint32_t(dst >> 32);
+    return cpFence(words, 7);
+}
+void coherenceProbe(NativeAdrenoVm *vm) {
+    uint32_t *k = native_gpu_coherence;
+    unsigned wanted = 1;
+    PE_parse_boot_argn("gpu-coherent", &wanted, sizeof wanted);
+    if (!wanted || !vm || !&native_adreno_io_coherent) {
+        snprintf(native_gpu_coherence_row, sizeof native_gpu_coherence_row, "H skip (arg %u vm %d)", wanted, vm != nullptr);
+        return;
+    }
+    constexpr uint64_t kIova = 0x18000000;
+    constexpr size_t kBytes = 4 * 4096;
+    const size_t kAllocBytes = (kBytes + PAGE_SIZE - 1u) & ~(size_t(PAGE_SIZE) - 1u);
+    uint8_t *buf = static_cast<uint8_t *>(IOMallocAligned(kAllocBytes, PAGE_SIZE));
+    NativeAdrenoMemory mem;
+    uint64_t handle = 0;
+    IOReturn st = buf ? mem.importTask(kernel_task, uint64_t(uintptr_t(buf)), kBytes, 40, kBytes) : kIOReturnNoMemory;
+    k[0] = 1;
+    if (!st) {k[0] = 2; st = vm->map(&mem, 0, kIova, 3, 1, 3, &handle);}
+    uint64_t phys[4] = {};
+    for (size_t j = 0; !st && j < mem.spanCount(); ++j)
+        for (size_t at = 0; at < mem.spans()[j].bytes; at += 4096) phys[(mem.spans()[j].offset + at) / 4096] = mem.spans()[j].physical + at;
+    static uint32_t words[1024];
+    bool pass = false;
+    if (!st && phys[0] && phys[1] && phys[2] && phys[3]) {
+        k[0] = 3;
+        volatile uint32_t *S = reinterpret_cast<volatile uint32_t *>(buf), *D = S + 1024, *R = S + 2048, *T = S + 3072;
+        // read direction. The proof needs S's new words still dirty in a CPU cache (DRAM still holding the old ones, k[1] >= 48 of 64
+        // lines) when the GPU copies S. int-150 found every line already written back once (d0/64) while both directions were right
+        // (r1024/0 w1024/1024): the precondition, not the snoop, had failed, and the whole boot ran with per-submission maintenance.
+        // So the setup repeats until the lines are seen dirty, up to eight times (attempts in the row), and only then does the GPU copy.
+        bool dirty = false;
+        for (unsigned attempt = 0; attempt < 8 && !st && !dirty; ++attempt) {
+            gCoherenceAttempts = attempt + 1;
+            for (unsigned i = 0; i < 1024; ++i) {S[i] = 0x11110000u | i; D[i] = 0; R[i] = 0x33330000u | i; T[i] = 0x44440000u | i;}
+            st = NativeAdrenoMaintainOwnedPages(buf, kBytes, NativeAdrenoCleanInvalidate);
+            for (unsigned i = 0; i < 1024; ++i) S[i] = 0x22220000u | i;
+            __asm__ volatile("dsb sy" ::: "memory");
+            k[1] = 0;
+            if (!st && dramPage(phys[0], words)) for (unsigned i = 0; i < 1024; i += 16) k[1] += words[i] == (0x11110000u | i);
+            dirty = k[1] >= 48;
+        }
+        if (!st && dirty) {
+            k[0] = 4;
+            if (gpuCopyPage(kIova, kIova + 4096) && dramPage(phys[1], words)) {
+                k[0] = 5;
+                for (unsigned i = 0; i < 1024; ++i) {k[2] += words[i] == (0x22220000u | i); k[3] += words[i] == (0x11110000u | i);}
+            }
+        }
+        // write direction: T written back and kept (clean, resident), then read so its lines are present when the GPU writes
+        if (!st && k[0] == 5) st = NativeAdrenoMaintainOwnedPages(const_cast<uint32_t *>(T), 4096, NativeAdrenoClean);
+        uint32_t touch = 0;
+        for (unsigned i = 0; i < 1024; ++i) touch += T[i];
+        __asm__ volatile("dsb sy" ::: "memory");
+        if (!st && k[0] == 5 && gpuCopyPage(kIova + 8192, kIova + 12288)) {
+            k[0] = 6;
+            for (unsigned i = 0; i < 1024; ++i) k[4] += T[i] == (0x33330000u | i);
+            if (dramPage(phys[3], words)) for (unsigned i = 0; i < 1024; ++i) k[5] += words[i] == (0x33330000u | i);
+        }
+        (void)touch;   /* the loads are volatile; the sum only keeps them one expression */
+        pass = k[0] == 6 && k[1] >= 48 && k[2] == 1024 && k[4] == 1024 && k[5] == 1024;
+    }
+    k[6] = uint32_t(st);
+    if (handle) (void)vm->unmap(handle);
+    // Whatever the result, no line of these pages stays in a CPU cache (a stale clean copy would outlive the free).
+    if (buf) (void)NativeAdrenoMaintainOwnedPages(buf, kBytes, NativeAdrenoCleanInvalidate);
+    (void)mem.release();
+    if (buf) IOFreeAligned(buf, kAllocBytes);
+    k[7] = pass;
+    native_adreno_io_coherent = pass ? 1 : 0;
+    static const char kFmtH[] = "H d%u/64 a%u r%u/%u w%u/%u s%x k%u -> %s";
+    snprintf(native_gpu_coherence_row, sizeof native_gpu_coherence_row, kFmtH, k[1], gCoherenceAttempts,
+             k[2], k[3], k[4], k[5], k[6], k[0], pass ? "on" : "off");
+}
+
 // The submission object on ring 0, the CP always-on counter as the GPU clock, and the published device for user clients.
 bool publish() {
     uint32_t *p = native_gpu_publish;
@@ -1208,6 +1322,7 @@ bool publish() {
     if (vaBits < 32 || vaBits > 48) {publishRow("no client window"); return false;}
     kDeviceInfo.va_start = GpuClientVaStart;
     kDeviceInfo.va_size = (uint64_t(1) << vaBits) - kDeviceInfo.va_start;
+    coherenceProbe(vm);
     p[0] = uint32_t(gSubmit->attach(vm, gRing));
     p[1] = uint32_t(gTimer->attach(&gTimerIo, NativeAdrenoTimeCp));
     p[2] = uint32_t(native_adreno_publish(vm, gSubmit, gRing, &gClock, p[1] ? nullptr : gTimer, &kDeviceInfo, vaBits,
@@ -1370,7 +1485,7 @@ bool metal() {
     // AGXDeviceUserClient") and the main userspace handed PencilKit a nil paint_kernel: Metal's setComputeFunction: validation aborted it.
     accelerator->setProperty("NativeSandboxGrantProcess", "backboardd,iconservicesagent,Preferences,CollectionsPoster,MobileNotes");
     // periph14: and every process signed for Metal (wallpaper posters, widget renderers), as SM-T733 does (t970-sandbox-grant-entitlement.patch).
-    accelerator->setProperty("NativeSandboxGrantEntitlement", "com.apple.security.ts.opengl-or-metal,com.apple.posterkit.provider");
+    accelerator->setProperty("NativeSandboxGrantEntitlement", "com.apple.security.ts.opengl-or-metal,com.apple.posterkit.provider,com.apple.runningboard.posterkit.host");   // the last: PosterBoard itself (run7: its open was refused)
     accelerator->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
     // Turnip's options for this board, which replace the plugin's default "sysmem,nocb" (NativeAdrenoMetalPlugin.mm
     // applyBoardTurnipDebug). That default keeps every pass in system memory against a hang of the A740's concurrent binning (BV
@@ -1602,6 +1717,18 @@ bool faultRow(char *line, size_t cap) {
         absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
         const uint32_t permille = lastNs && ns > lastNs && busy >= lastBusy
             ? uint32_t((busy - lastBusy) * 1000000000ull / 19200000ull * 1000 / (ns - lastNs)) : 0;
+        {
+            static uint64_t lastCycles, lastCycleNs;
+            uint32_t chi = gpuRead(0x401), clo = gpuRead(0x400);
+            const uint32_t chi2 = gpuRead(0x401);
+            if (chi2 != chi) {clo = gpuRead(0x400); chi = chi2;}
+            uint64_t at = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time(), &at);
+            const uint64_t cycles = uint64_t(chi) << 32 | clo;
+            native_t970_gpu_khz = lastCycleNs && at > lastCycleNs && cycles > lastCycles
+                ? uint32_t((cycles - lastCycles) * 1000 / ((at - lastCycleNs) / 1000)) : 0;
+            lastCycles = cycles; lastCycleNs = at;
+        }
         lastBusy = busy; lastNs = ns;
         const NativeAdrenoSubmitStats st = gSubmit->stats();
         const uint32_t rptr = gpuRead(0x806), ib1 = gpuRead(0x928), rem1 = gpuRead(0x92a);

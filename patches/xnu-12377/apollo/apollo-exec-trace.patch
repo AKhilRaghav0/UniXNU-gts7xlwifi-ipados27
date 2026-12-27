@@ -1,0 +1,523 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -2738,7 +2738,9 @@
+ #endif
+ 
+ 	/* Avoid immediate VM faults back into kernel */
++	boot_progress_process_stage(proc_getpid(p),p->p_name,"exec prefault enter");
+ 	exec_prefault_data(p, imgp, &load_result);
++	boot_progress_process_stage(proc_getpid(p),p->p_name,"exec prefault returned");
+ 
+ 	vm_map_switch_back(switch_ctx);
+ 
+@@ -10070,6 +10072,27 @@
+ 		boot_progress_process_stage(proc_getpid(p),p->p_name,"exec process signature enter");
+ 		error = proc_process_signature(p, &signature_failure_reason);
+ 		boot_progress_process_stage(proc_getpid(p),p->p_name,error ? "exec process signature REFUSED" : "exec process signature accepted");
++		if (!error && proc_getpid(p) == 1) { extern void apollo_exec_watch(void *); apollo_exec_watch(imgp->ip_new_thread); }
++		if (!error) {
++			int ui_trace = 0, role = -1;
++			if (!strcmp(p->p_name, "SpringBoard")) role = 0;
++			else if (!strcmp(p->p_name, "backboardd")) role = 1;
++			else if (!strcmp(p->p_name, "lsd")) role = 2;
++			else if (!strcmp(p->p_name, "installd")) role = 3;
++			else {
++				const char *leaf = vnode_getname(imgp->ip_vp);
++				if (leaf && !strcmp(leaf, "containermanagerd")) role = 4;
++				else if (leaf && !strcmp(leaf, "containermanagerd_system")) role = 5;
++				else if (leaf && !strcmp(leaf, "com.apple.datamigrator")) role = 6;
++				if (leaf) vnode_putname(leaf);
++			}
++			if (role >= 0 && PE_parse_boot_argn("apollo-ui-trace", &ui_trace, sizeof(ui_trace)) && ui_trace == 1) {
++				extern uint64_t sheng_sb_wait_tid;
++				extern void apollo_ui_register(void *, int);
++				if (role == 0) sheng_sb_wait_tid = thread_tid(imgp->ip_new_thread);
++				apollo_ui_register(imgp->ip_new_thread, role);
++			}
++		}
+ 	}
+ 
+ 	if (0 == error) {
+@@ -10079,7 +10092,9 @@
+ 		 * but for the main thread the signature was not yet attached
+ 		 * at that time.
+ 		 */
++		boot_progress_process_stage(proc_getpid(p),p->p_name,"exec thread signature enter");
+ 		kr = thread_process_signature(imgp->ip_new_thread, proc_get_task_raw(p));
++		boot_progress_process_stage(proc_getpid(p),p->p_name,"exec thread signature returned");
+ 
+ 		if (kr != KERN_SUCCESS) {
+ 			error = EINVAL;
+@@ -10163,12 +10178,14 @@
+ 	if (vm_map_page_shift(current_map()) < (int)PAGE_SHIFT) {
+ 		DEBUG4K_LOAD("entry_point 0x%llx\n", (uint64_t)load_result->entry_point);
+ 	}
++	boot_progress_process_stage(proc_getpid(p),p->p_name,"exec entry vm_fault enter");
+ 	kr = vm_fault(current_map(),
+ 	    vm_map_trunc_page(load_result->entry_point,
+ 	    vm_map_page_mask(current_map())),
+ 	    VM_PROT_READ | VM_PROT_EXECUTE,
+ 	    FALSE, VM_KERN_MEMORY_NONE,
+ 	    THREAD_UNINT, NULL, 0);
++	boot_progress_process_stage(proc_getpid(p),p->p_name,"exec entry vm_fault returned");
+ 	if (kr != KERN_SUCCESS) {
+ 		DEBUG4K_ERROR("map %p va 0x%llx -> 0x%x\n", current_map(), (uint64_t)vm_map_trunc_page(load_result->entry_point, vm_map_page_mask(current_map())), kr);
+ 	}
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -96,11 +96,99 @@
+ 	int             error;
+ 	unsigned short  code, syscode;
+ 	pid_t           pid;
++	int apollo_trace_this_call = 0;
++	int apollo_ma_trace = 0;
++	int apollo_ma_role = -1;
++	char apollo_ma_path[160];
++	apollo_ma_path[0] = 0;
+ 	struct uthread *uthread = get_bsdthread_info(thread_act);
+ 
+ 	uthread_reset_proc_refcount(uthread);
+ 
+ 	code = arm_get_syscall_number(state);
++	if (proc_getpid(proc) == 1 || strcmp(proc->p_name, "tzinit") == 0) {
++		extern int apollo_exec_syscall(unsigned, uint64_t, int);
++		apollo_trace_this_call = apollo_exec_syscall(code, get_saved_state_pc(state), proc_getpid(proc));
++		if (apollo_trace_this_call && (code == 5 || code == 463)) {
++			char path[192]; size_t copied = 0;
++			user_addr_t address = get_saved_state_reg(state, code == 463 ? 1 : 0);
++			if (!copyinstr(address, path, sizeof(path), &copied)) {
++				extern void bootlog_stage(const char *);
++				bootlog_stage("exec-watch: startup open path"); bootlog_stage(path);
++			}
++		}
++		if (apollo_trace_this_call && code == 4 && get_saved_state_reg(state, 0) <= 3) {
++			char message[193];
++			size_t length = (size_t)get_saved_state_reg(state, 2);
++			if (length > sizeof(message) - 1) length = sizeof(message) - 1;
++			if (length && !copyin(get_saved_state_reg(state, 1), message, length)) {
++				for (size_t i = 0; i < length; ++i)
++					if ((unsigned char)message[i] < 32 || (unsigned char)message[i] > 126) message[i] = ' ';
++				message[length] = 0;
++				extern void bootlog_stage(const char *);
++				bootlog_stage("exec-watch: startup write"); bootlog_stage(message);
++			}
++		}
++	}
++	apollo_ma_role = !strcmp(proc->p_name, "mobileactivationd") ? 0 : (!strcmp(proc->p_name, "securityd") ? 1 : -1);
++	if (apollo_ma_role >= 0) {
++		extern int apollo_ma_syscall_prepare(unsigned, int, int);
++		apollo_ma_trace = apollo_ma_syscall_prepare(code, proc_getpid(proc), apollo_ma_role);
++		if (apollo_ma_trace) {
++			const char *tag = apollo_ma_role == 0 ? "MA" : "SEC";
++			user_addr_t paddr = 0;
++			if (code == 5 || code == 33 || code == 58 || code == 136 || code == 188 ||
++			    code == 220 || code == 274 || code == 338 || code == 340 || code == 398)
++				paddr = get_saved_state_reg(state, 0);
++			else if (code == 463 || code == 464 || code == 466 || code == 469 ||
++			         code == 470 || code == 472 || code == 473 || code == 475 || code == 476)
++				paddr = get_saved_state_reg(state, 1);
++			if (paddr) {
++				size_t copied = 0;
++				if (copyinstr(paddr, apollo_ma_path, sizeof(apollo_ma_path), &copied))
++					apollo_ma_path[0] = 0;
++			}
++			if (code == 4 && get_saved_state_reg(state, 0) <= 3) {
++				char message[193];
++				size_t length = (size_t)get_saved_state_reg(state, 2);
++				if (length > sizeof(message) - 1) length = sizeof(message) - 1;
++				if (length && !copyin(get_saved_state_reg(state, 1), message, length)) {
++					for (size_t i = 0; i < length; ++i)
++						if ((unsigned char)message[i] < 32 || (unsigned char)message[i] > 126) message[i] = ' ';
++					message[length] = 0;
++					extern void bootlog_stage(const char *);
++					char hdr[32];
++					snprintf(hdr, sizeof(hdr), "Apollo %s write:", tag);
++					bootlog_stage(hdr); bootlog_stage(message);
++				}
++			}
++			if (code == 121 && get_saved_state_reg(state, 0) <= 16) {
++				struct { uint64_t base; uint64_t len; } iovs[8];
++				size_t iovcnt = (size_t)get_saved_state_reg(state, 2);
++				if (iovcnt > 8) iovcnt = 8;
++				if (iovcnt && !copyin(get_saved_state_reg(state, 1), iovs, iovcnt * sizeof(iovs[0]))) {
++					char message[769];
++					size_t pos = 0;
++					for (size_t v = 0; v < iovcnt && pos < sizeof(message) - 1; ++v) {
++						size_t take = (size_t)iovs[v].len;
++						if (take > sizeof(message) - 1 - pos) take = sizeof(message) - 1 - pos;
++						if (take && !copyin((user_addr_t)iovs[v].base, message + pos, take)) pos += take;
++					}
++					if (pos) {
++						for (size_t i = 0; i < pos; ++i)
++							if ((unsigned char)message[i] < 32 || (unsigned char)message[i] > 126) message[i] = ' ';
++						message[pos] = 0;
++						extern void bootlog_stage(const char *);
++						for (size_t off = 0; off < pos; off += 192) {
++							char chunk[224];
++							snprintf(chunk, sizeof(chunk), "Apollo %s wv[%zu]: %.192s", tag, off, message + off);
++							bootlog_stage(chunk);
++						}
++					}
++				}
++			}
++		}
++	}
+ 
+ #define unix_syscall_kprintf(x...)      /* kprintf("unix_syscall: " x) */
+ 
+@@ -180,6 +266,14 @@
+ 	AUDIT_SYSCALL_ENTER(code, proc, uthread);
+ 	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
+ 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
++	if (apollo_trace_this_call) {
++		extern void apollo_exec_syscall_return(unsigned, int, int, int);
++		apollo_exec_syscall_return(code, error, uthread->uu_rval[0], proc_getpid(proc));
++	}
++	if (apollo_ma_trace) {
++		extern void apollo_ma_syscall_done(unsigned, uint64_t, int, int, int, const char *, int);
++		apollo_ma_syscall_done(code, get_saved_state_pc(state), error, uthread->uu_rval[0], proc_getpid(proc), apollo_ma_path, apollo_ma_role);
++	}
+ 
+ #if CONFIG_MACF
+ skip_syscall:
+--- a/osfmk/conf/files
++++ b/osfmk/conf/files
+@@ -186,6 +186,7 @@
+ osfmk/kern/smr.c		standard
+ osfmk/kern/stack.c			standard
+ osfmk/kern/startup.c			standard
++osfmk/kern/apollo_exec_watch.c		standard
+ osfmk/kern/static_if_common.c	standard
+ osfmk/kern/sync_sema.c		standard
+ osfmk/kern/syscall_subr.c		standard
+--- /dev/null
++++ b/osfmk/kern/apollo_exec_watch.c
+@@ -0,0 +1,328 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++/* Opt-in Apollo init-thread diagnosis, xnu-12377.121.6. Read-only, racy snapshots.
++ * Retain the thread; inspect only waiting stacks, with bounded no-fault reads. */
++#include <kern/thread.h>
++#include <kern/task.h>
++#include <kern/queue.h>
++#include <kern/sched_prim.h>
++#include <kern/clock.h>
++#include <vm/vm_map_xnu.h>
++#include <arm/thread.h>
++#include <arm/machine_routines.h>
++#include <mach/arm/thread_status.h>
++#include <pexpert/pexpert.h>
++#include <kern/misc_protos.h>
++#include <arm/cpu_number.h>
++#include <string.h>
++extern void bootlog_stage(const char *);
++void apollo_exec_watch(void *);
++void apollo_ui_register(void *, int);
++int apollo_exec_syscall(unsigned, uint64_t, int);
++void apollo_exec_syscall_return(unsigned, int, int, int);
++static bool apollo_exec_watched;
++static thread_t apollo_ui_threads[7];
++static int apollo_ui_started;
++
++static void
++apollo_dump_ui_role(thread_t rep, const char *tag, unsigned sample)
++{
++    if (!rep) return;
++    task_t task = get_threadtask(rep);
++    if (!task || !task->active) return;
++    struct {
++        uint64_t tid, ev, upc, ulr, ufp, ux1, klr, k1;
++        int st;
++        uint16_t hint;
++    } rows[12];
++    unsigned count = 0, total = 0;
++    vm_map_t umap = VM_MAP_NULL;
++    bool want_stacks = tag[0] != 'B';
++    task_lock(task);
++    if (task->active) {
++        thread_t th;
++        queue_iterate(&task->threads, th, thread_t, task_threads) {
++            ++total;
++            if (count >= ((tag[0] == 'C' || tag[0] == 'D') ? 8u : 12u)) continue;
++            rows[count].tid = thread_tid(th);
++            rows[count].st = th->state;
++            rows[count].hint = th->block_hint;
++            rows[count].ev = (uint64_t)th->wait_event;
++            rows[count].upc = 0;
++            rows[count].ulr = 0;
++            rows[count].ufp = 0;
++            rows[count].ux1 = 0;
++            rows[count].klr = 0;
++            rows[count].k1 = 0;
++            arm_saved_state_t *uss_ptr = find_user_regs(th);
++            arm_saved_state_t uss;
++            if (uss_ptr && ml_nofault_copy((vm_offset_t)uss_ptr, (vm_offset_t)&uss, sizeof(uss)) == sizeof(uss)) {
++                rows[count].upc = get_saved_state_pc(&uss);
++                rows[count].ulr = get_saved_state_lr(&uss);
++                rows[count].ufp = get_saved_state_fp(&uss);
++                rows[count].ux1 = get_saved_state_reg(&uss, 1);
++            }
++            if ((th->state & TH_WAIT) && th->machine.kstackptr && th->kernel_stack) {
++                arm_kernel_saved_state_t kss;
++                if (ml_nofault_copy((vm_offset_t)&thread_get_kernel_state(th)->machine.ss, (vm_offset_t)&kss, sizeof(kss)) == sizeof(kss)) {
++                    rows[count].klr = kss.lr;
++                    uint64_t fp = kss.fp, bottom = th->kernel_stack, top = bottom + kernel_stack_size;
++                    uint64_t words[2];
++                    if (!(fp & 15) && fp >= bottom && fp <= top - sizeof(words) &&
++                        ml_nofault_copy((vm_offset_t)fp, (vm_offset_t)words, sizeof(words)) == sizeof(words))
++                        rows[count].k1 = words[1];
++                }
++            }
++            ++count;
++        }
++        if (want_stacks) {
++            umap = get_task_map(task);
++            if (umap) vm_map_reference(umap);
++        }
++    }
++    task_unlock(task);
++    char line[224];
++    snprintf(line, sizeof(line), "Apollo UI[%s]: sample=%u threads=%u", tag, sample, total);
++    bootlog_stage(line);
++    for (unsigned i = 0; i < count; ++i) {
++        snprintf(line, sizeof(line),
++            "Apollo UI[%s]: #%u tid=0x%llx st=0x%x h=0x%x ev=0x%llx klr=0x%llx k1=0x%llx upc=0x%llx ulr=0x%llx",
++            tag, i, (unsigned long long)rows[i].tid, rows[i].st, rows[i].hint,
++            (unsigned long long)rows[i].ev, (unsigned long long)rows[i].klr,
++            (unsigned long long)rows[i].k1, (unsigned long long)rows[i].upc, (unsigned long long)rows[i].ulr);
++        bootlog_stage(line);
++    }
++    if (umap) {
++        static uint64_t seen_tid[7][24], seen_pc[7][24];
++        static unsigned seen_n[7];
++        unsigned r = tag[0] == 'S' ? 0 : (tag[0] == 'B' ? 1 : (tag[0] == 'L' ? 2 : (tag[0] == 'I' ? 3 : (tag[0] == 'C' ? (tag[1] == 'M' ? 4 : 5) : 6))));
++        if (r >= 2 && (sample == 12 || sample == 20)) seen_n[r] = 0;
++        for (unsigned i = 0; i < count; ++i) {
++            if (rows[i].hint == 0xf || rows[i].hint == 0xe || !rows[i].ufp) continue;
++            bool dup = false;
++            for (unsigned k = 0; k < seen_n[r]; ++k) {
++                if (seen_tid[r][k] == rows[i].tid && seen_pc[r][k] == rows[i].upc) { dup = true; break; }
++            }
++            if (dup) continue;
++            if (seen_n[r] < 24) { seen_tid[r][seen_n[r]] = rows[i].tid; seen_pc[r][seen_n[r]] = rows[i].upc; ++seen_n[r]; }
++            uint32_t uword = 0xffffffffu;
++            if (rows[i].ux1 && !(rows[i].ux1 & 3))
++                (void)vm_map_read_user(umap, (vm_map_offset_ut)rows[i].ux1, &uword, sizeof(uword));
++            snprintf(line, sizeof(line), "Apollo UI[%s-stk]: tid=0x%llx x1=0x%llx word=0x%x fp=0x%llx",
++                tag, (unsigned long long)rows[i].tid, (unsigned long long)rows[i].ux1, uword, (unsigned long long)rows[i].ufp);
++            bootlog_stage(line);
++            uint64_t fp = rows[i].ufp & 0x00007fffffffffffULL;
++            for (unsigned f = 0; f < 16 && fp && !(fp & 7); ++f) {
++                uint64_t frame[2] = {};
++                if (vm_map_read_user(umap, (vm_map_offset_ut)fp, frame, sizeof(frame)) != KERN_SUCCESS) break;
++                uint64_t next = frame[0] & 0x00007fffffffffffULL;
++                uint64_t ret = frame[1] & 0x00007fffffffffffULL;
++                snprintf(line, sizeof(line), "Apollo UI[%s-stk]: #%u pc=0x%llx fp=0x%llx",
++                    tag, f, (unsigned long long)ret, (unsigned long long)next);
++                bootlog_stage(line);
++                if (next <= fp) break;
++                fp = next;
++            }
++        }
++        vm_map_deallocate(umap);
++    }
++}
++
++static void
++apollo_ui_inspect(__unused void *argument, __unused wait_result_t result)
++{
++    for (unsigned sample = 0; sample < 30; ++sample) {
++        uint64_t deadline;
++        clock_interval_to_deadline(30, NSEC_PER_SEC, &deadline);
++        assert_wait_deadline((event_t)&apollo_ui_started, THREAD_UNINT, deadline);
++        thread_block(THREAD_CONTINUE_NULL);
++        if (sample == 0) {
++            uint64_t t0 = mach_absolute_time(), v = 1;
++            for (unsigned k = 0; k < 1000000; ++k) __asm__ volatile("add %0, %0, #1" : "+r"(v));
++            uint64_t dt = mach_absolute_time() - t0;
++            char line[128];
++            snprintf(line, sizeof(line), "Apollo UI: cpu=%d alu_1M_dt=%llu est_mhz=%llu (v=%llu)",
++                cpu_number(), (unsigned long long)dt, dt ? (unsigned long long)(19200000ULL / dt) : 0ULL, (unsigned long long)v);
++            bootlog_stage(line);
++        }
++        apollo_dump_ui_role(os_atomic_load(&apollo_ui_threads[0], acquire), "SB", sample);
++        apollo_dump_ui_role(os_atomic_load(&apollo_ui_threads[1], acquire), "BB", sample);
++        apollo_dump_ui_role(os_atomic_load(&apollo_ui_threads[2], acquire), "LSD", sample);
++        apollo_dump_ui_role(os_atomic_load(&apollo_ui_threads[3], acquire), "IN", sample);
++        apollo_dump_ui_role(os_atomic_load(&apollo_ui_threads[4], acquire), "CM", sample);
++        apollo_dump_ui_role(os_atomic_load(&apollo_ui_threads[5], acquire), "CS", sample);
++        apollo_dump_ui_role(os_atomic_load(&apollo_ui_threads[6], acquire), "DM", sample);
++    }
++    thread_terminate_self();
++}
++
++void
++apollo_ui_register(void *argument, int role)
++{
++    if (role < 0 || role > 6 || !argument) return;
++    thread_t th = (thread_t)argument;
++    thread_t old = os_atomic_load(&apollo_ui_threads[role], acquire);
++    if (old && get_threadtask(old) && get_threadtask(old)->active) return;
++    thread_reference(th);
++    if (!os_atomic_cmpxchg(&apollo_ui_threads[role], old, th, acq_rel))
++        thread_deallocate(th);
++    if (role == 0 && !os_atomic_xchg(&apollo_ui_started, 1, acq_rel)) {
++        thread_t inspector;
++        if (kernel_thread_start(apollo_ui_inspect, NULL, &inspector) == KERN_SUCCESS)
++            thread_deallocate(inspector);
++    }
++}
++
++static void
++apollo_exec_inspect(void *argument, __unused wait_result_t result)
++{
++    thread_t target = (thread_t)argument;
++    for (unsigned sample = 0; sample < 2; ++sample) {
++        uint64_t deadline;
++        clock_interval_to_deadline(3, NSEC_PER_SEC, &deadline);
++        assert_wait_deadline((event_t)target, THREAD_UNINT, deadline);
++        thread_block(THREAD_CONTINUE_NULL);
++        char line[192];
++        int state = target->state;
++        snprintf(line, sizeof(line), "exec-watch: sample=%u state=0x%x hint=0x%x event=0x%llx",
++            sample, state, target->block_hint, (unsigned long long)target->wait_event);
++        bootlog_stage(line);
++        if (!(state & TH_WAIT) || !target->machine.kstackptr || !target->kernel_stack) continue;
++        arm_kernel_saved_state_t saved;
++        if (ml_nofault_copy((vm_offset_t)&thread_get_kernel_state(target)->machine.ss,
++            (vm_offset_t)&saved, sizeof(saved)) != sizeof(saved)) continue;
++        uint64_t fp = saved.fp, previous = 0;
++        uint64_t bottom = target->kernel_stack, top = bottom + kernel_stack_size;
++        snprintf(line, sizeof(line), "exec-watch: lr=0x%llx fp=0x%llx sp=0x%llx",
++            (unsigned long long)saved.lr, (unsigned long long)fp, (unsigned long long)saved.sp);
++        bootlog_stage(line);
++        for (unsigned frame = 0; frame < 32; ++frame) {
++            uint64_t words[2];
++            if ((fp & 15) || fp < bottom || fp > top - sizeof(words) || fp <= previous ||
++                ml_nofault_copy((vm_offset_t)fp, (vm_offset_t)words, sizeof(words)) != sizeof(words)) break;
++            snprintf(line, sizeof(line), "exec-watch: frame=%u lr=0x%llx", frame, (unsigned long long)words[1]);
++            bootlog_stage(line);
++            previous = fp;
++            fp = words[0];
++        }
++    }
++    thread_deallocate(target);
++    thread_terminate_self();
++}
++
++void
++apollo_exec_watch(void *argument)
++{
++    int enabled = 0;
++    if (apollo_exec_watched || !PE_parse_boot_argn("apollo-exec-trace", &enabled, sizeof(enabled)) || enabled != 1) return;
++    apollo_exec_watched = true;
++    extern uint64_t dyld_flags;
++    extern vm_address_t commpage_rw_addr;
++    uint64_t actual = UINT64_MAX;
++    /* xnu-12377.121.6 arm/cpu_capabilities.h: _COMM_PAGE_DYLD_FLAGS offset 0x160. */
++    if (commpage_rw_addr) ml_nofault_copy(commpage_rw_addr + 0x160, (vm_offset_t)&actual, sizeof(actual));
++    char line[128];
++    snprintf(line, sizeof(line), "exec-watch: dyld_flags=0x%llx commpage=0x%llx",
++        (unsigned long long)dyld_flags, (unsigned long long)actual);
++    bootlog_stage(line);
++    thread_t target = (thread_t)argument, inspector;
++    thread_reference(target);
++    if (kernel_thread_start(apollo_exec_inspect, target, &inspector) == KERN_SUCCESS)
++        thread_deallocate(inspector);
++    else thread_deallocate(target);
++}
++
++int
++apollo_exec_syscall(unsigned code, uint64_t pc, int pid)
++{
++    static unsigned count, map_count, tz_count;
++    int enabled = 0;
++    if (!PE_parse_boot_argn("apollo-exec-trace", &enabled, sizeof(enabled)) || enabled != 1) return 0;
++    if (pid != 1) { if (tz_count++ >= 512) return 0; }
++    else if (code == 536) { if (map_count++ >= 4) return 0; }
++    else if (count++ >= 512) return 0;
++    char line[128];
++    snprintf(line, sizeof(line), "exec-watch: PID%d BSD syscall=%u pc=0x%llx", pid, code, (unsigned long long)pc);
++    bootlog_stage(line);
++    return 1;
++}
++
++ void
++ apollo_exec_syscall_return(unsigned code, int error, int result, int pid)
++ {
++     char line[128];
++     snprintf(line, sizeof(line), "exec-watch: PID%d return code=%u error=%d result=%d", pid, code, error, result);
++     bootlog_stage(line);
++ }
++
++static struct {
++    int first_pid;
++    unsigned log_count;
++    unsigned sysctl_n;
++    unsigned cap;
++    const char *tag;
++} apollo_proc_watch[2] = {
++    {0, 0, 0, 200, "MA"},
++    {0, 0, 0, 120, "SEC"},
++};
++
++int
++apollo_ma_syscall_prepare(unsigned code __unused, int pid, int role)
++{
++    int enabled = 0;
++    if (role < 0 || role > 1) return 0;
++    if (!PE_parse_boot_argn("apollo-ui-trace", &enabled, sizeof(enabled)) || enabled != 1) return 0;
++    int expected = 0;
++    (void)__atomic_compare_exchange_n(&apollo_proc_watch[role].first_pid, &expected, pid, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
++    if (__atomic_load_n(&apollo_proc_watch[role].first_pid, __ATOMIC_RELAXED) != pid) return 0;
++    return __atomic_load_n(&apollo_proc_watch[role].log_count, __ATOMIC_RELAXED) < apollo_proc_watch[role].cap;
++}
++
++static bool
++apollo_ma_interesting_syscall(unsigned code, int error, const char *path, int role)
++{
++    if (error == 0) {
++        /* Drop benign high-frequency polling/thread/dyld noise so the cap reaches the crash site. */
++        if (code == 6 || code == 20 || code == 24 || code == 25 || code == 43 ||
++            code == 46 || code == 73 || code == 74 || code == 75 || code == 92 ||
++            code == 153 || code == 169 || code == 194 || code == 197 || code == 199 ||
++            code == 236 || code == 266 || code == 286 || code == 322 || code == 327 ||
++            code == 329 || code == 336 || code == 339 || code == 366 || code == 367 ||
++            code == 368 || code == 372 || code == 374 || code == 375 || code == 381 ||
++            code == 396 || code == 399 || code == 427 || code == 443 || code == 494 ||
++            code == 500 || code == 515 || code == 516 || code == 536 || code == 544 ||
++            code == 550) return false;
++        if (code == 202) {
++            if (__atomic_fetch_add(&apollo_proc_watch[role].sysctl_n, 1, __ATOMIC_RELAXED) >= 8) return false;
++        }
++        if (path && path[0] && (!strncmp(path, "/System/Library/", 16) || !strncmp(path, "/usr/lib/", 9)))
++            return false;
++        return true;
++    }
++    if (error == 45 && code == 38) return false;
++    if (error == 3 && (code == 286 || code == 494)) return false;
++    if (error == 34 && (code == 169 || code == 170)) return false;
++    if (error == 93 && code == 234) return false;
++    if (error == 2 && path && (!strncmp(path, "/System/Library/Caches/com.apple.dyld", 37) ||
++        !strncmp(path, "/System/Volumes/Preboot/Cryptexes/", 34) ||
++        !strncmp(path, "/private/preboot/Cryptexes/", 27) ||
++        !strncmp(path, "/System/Cryptexes/", 18))) return false;
++    return true;
++}
++
++void
++apollo_ma_syscall_done(unsigned code, uint64_t pc, int error, int result, int pid, const char *path, int role)
++{
++    if (role < 0 || role > 1) return;
++    if (!apollo_ma_interesting_syscall(code, error, path, role)) return;
++    if (__atomic_fetch_add(&apollo_proc_watch[role].log_count, 1, __ATOMIC_RELAXED) >= apollo_proc_watch[role].cap) return;
++    char line[224];
++    const char *tag = apollo_proc_watch[role].tag;
++    if (path && path[0]) {
++        snprintf(line, sizeof(line), "Apollo %s sys[%d]: c=%u err=%d res=%d pc=0x%llx p=%s",
++            tag, pid, code, error, result, (unsigned long long)pc, path);
++    } else {
++        snprintf(line, sizeof(line), "Apollo %s sys[%d]: c=%u err=%d res=%d pc=0x%llx",
++            tag, pid, code, error, result, (unsigned long long)pc);
++    }
++    bootlog_stage(line);
++}

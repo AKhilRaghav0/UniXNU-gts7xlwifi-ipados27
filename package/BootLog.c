@@ -66,6 +66,16 @@ extern volatile int native_gpu_addon2_status __attribute__((weak_import));
 extern volatile int native_gpu_addon3_stage __attribute__((weak_import));
 extern volatile int native_gpu_addon3_status __attribute__((weak_import));
 extern volatile int native_cryptex_os_stage __attribute__((weak_import));
+// gts7xlwifi: native_owner_cache_prepare() in bsd/kern/kern_exec.c walks six numbered steps between the
+// "SystemOS mount enter" and "SystemOS mount returned" progress markers. This board stops between those two
+// markers with no further UFS traffic, so the step number is the only thing that says which call blocked.
+// 1 = root authorized, 2 = cache volume device found, 3 = mount() entered, 4 = mounted root looked up,
+// 5 = mount authorized, 6 = environment published. A stage that stays at 2 means mount() never returned.
+extern volatile int native_owner_cache_stage __attribute__((weak_import));
+extern volatile int native_owner_cache_mount_status __attribute__((weak_import));
+extern volatile int native_owner_cache_readonly __attribute__((weak_import));
+extern volatile int native_owner_cache_authorized __attribute__((weak_import));
+extern volatile int native_owner_cache_native_union __attribute__((weak_import));
 extern volatile int native_cryptex_os_status __attribute__((weak_import));
 extern volatile int native_gestalt_cache_status __attribute__((weak_import));
 extern volatile int native_ls_store_status __attribute__((weak_import));
@@ -86,12 +96,19 @@ extern char native_staged_apps_path[96] __attribute__((weak_import));
 extern const char *boot_progress_tag(void) __attribute__((weak_import));
 extern unsigned boot_ui_trace_role_rows(unsigned, char [][120], unsigned, unsigned) __attribute__((weak_import));
 extern unsigned boot_ui_trace_hot_rows(char [][120], unsigned) __attribute__((weak_import));
+extern unsigned t970_wake_rows(char [][120], unsigned) __attribute__((weak_import));   // t970-wake-counter.patch
 extern unsigned boot_ui_trace_mutex_owner_rows(const void *, char [][120], unsigned) __attribute__((weak_import));
 extern int armcpu_stall_row(char *, size_t) __attribute__((weak_import));
 extern int t970_dpu_timing_row(char *, size_t) __attribute__((weak_import));
 // gts7xlwifi direct scanout: NativeLegacyDisplay's discovery (native_t970_direct) and counters (native_legacy_direct), NativeUfs's
 // display window (native_ufs_dpu_state: bit 31 on, 0xdead000N the refusal; native_ufs_dpu_smmu[4] slot|bank<<16 of stream 0x820).
 extern volatile uint32_t native_t970_direct[11] __attribute__((weak_import));
+extern volatile uint32_t native_t970_qos[8] __attribute__((weak_import));
+extern volatile uint32_t native_t970_frame[4] __attribute__((weak_import));
+extern volatile uint64_t native_t970_gpu_time[8][6] __attribute__((weak_import));
+extern volatile uint32_t native_t970_gpu_khz __attribute__((weak_import));
+extern volatile uint32_t native_legacy_formats[10] __attribute__((weak_import));
+extern void proc_name(int pid, char *buf, int size);
 extern volatile uint32_t native_t970_swapfmt[5] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_direct[14] __attribute__((weak_import));
 extern volatile uint32_t native_ufs_dpu_smmu[24] __attribute__((weak_import));
@@ -130,9 +147,9 @@ extern volatile uint32_t native_wifi_ev[48] __attribute__((weak_import));
 extern volatile uint32_t native_wifi_ldo[24] __attribute__((weak_import));
 extern volatile uint32_t native_wifi_mhi[16] __attribute__((weak_import));
 extern volatile uint32_t native_wifi_mhi_ms[8] __attribute__((weak_import));
-extern char native_wifi_text[512][112] __attribute__((weak_import));
+extern char native_wifi_text[64][112] __attribute__((weak_import));
 extern volatile uint32_t native_wifi_text_n __attribute__((weak_import));
-extern char native_wifi_note[128][112] __attribute__((weak_import));
+extern char native_wifi_note[32][112] __attribute__((weak_import));
 extern volatile uint32_t native_wifi_note_n __attribute__((weak_import));
 extern int native_ufs_extra_fault(uint32_t *) __attribute__((weak_import));
 // Polled UFS transport counters and the age of the command on the wire (ShengUfs RootCommands.h).
@@ -306,7 +323,7 @@ extern volatile uint64_t native_gpu_idle_sleeps __attribute__((weak_import));
 extern volatile uint64_t native_gpu_idle_spins __attribute__((weak_import));
 extern volatile uint32_t native_adreno_coherent_skips[4] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_io_coherent __attribute__((weak_import));
-extern char native_cpufreq_row[120] __attribute__((weak_import));
+extern char native_cpufreq_row[200] __attribute__((weak_import));
 extern uint32_t native_gpu_perf_vote[2] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_pool_status __attribute__((weak_import));
 extern volatile uint32_t native_adreno_pool_wc __attribute__((weak_import));
@@ -330,6 +347,9 @@ extern int boot_reset_probe(char *, unsigned) __attribute__((weak_import));
 extern int boot_reset_bootloader(char *, unsigned) __attribute__((weak_import));
 extern int boot_reset_mark_bootloader(char *, unsigned) __attribute__((weak_import));
 extern int boot_reset_watchdog(uint32_t, char *, unsigned) __attribute__((weak_import));
+extern int boot_reset_pon_reason(char *, unsigned) __attribute__((weak_import));
+extern int boot_reset_imem_dump(char *, unsigned) __attribute__((weak_import));
+extern int boot_reset_dump_table(char *, unsigned) __attribute__((weak_import));
 extern volatile uint64_t native_adreno_import_diag[10] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_import_stage __attribute__((weak_import));
 extern volatile uint64_t native_adreno_import_live[3 + 8 * 4] __attribute__((weak_import));
@@ -340,6 +360,11 @@ extern volatile uint64_t native_adreno_import_fail_pa __attribute__((weak_import
 // PON text at 50, so 64 truncated it before pon_rc and left the PON verdict unreadable even when
 // the write happened. 160 leaves room for a wider status word and a longer PON line.
 static char boot_log_reset_probe_text[240], boot_log_reset_result[200], boot_log_reset_mark[160], boot_log_reset_watchdog[120];
+static char boot_log_pon_reason[200];
+static char boot_log_imem_dump[460];
+// The dump table is walked two levels deep, so this one needs the room: a top entry
+// plus its sub-table and 12 sub-entries is already ~300 bytes.
+static char boot_log_dump_table[1024];
 // The kernel message buffer (bsd/sys/msgbuf.h); only these leading fields are read.
 struct boot_log_msgbuf {int msg_magic, msg_size, msg_bufx, msg_bufr; char *msg_bufc;};
 extern struct boot_log_msgbuf *msgbufp;
@@ -557,6 +582,16 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
   }
   // The OS cryptex path (kern_exec.c native_cryptex_os_view; stage 5 = a WebKit extension found through /System/Cryptexes/OS) and the
   // removed MobileGestalt cache (0 removed, 2 none there).
+  if (&native_owner_cache_stage) {
+    char row[120];
+    snprintf(row, sizeof row, "[owner cache] stage=%d mount=%d ro=%d union=%d auth=%d",
+             native_owner_cache_stage,
+             &native_owner_cache_mount_status ? native_owner_cache_mount_status : -1,
+             &native_owner_cache_readonly ? native_owner_cache_readonly : -1,
+             &native_owner_cache_native_union ? native_owner_cache_native_union : -1,
+             &native_owner_cache_authorized ? native_owner_cache_authorized : -1);
+    at = put(out, at, cap, row, sizeof row);
+  }
   if (&native_cryptex_os_stage && &native_gestalt_cache_status) {
     char row[80];
     snprintf(row, sizeof row, "[cryptex os] stage=%d status=%d gestalt-cache=%d ls-store=%d", native_cryptex_os_stage, native_cryptex_os_status,
@@ -638,6 +673,12 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
                &native_legacy_direct ? native_legacy_direct[8] : 0, &native_legacy_direct ? native_legacy_direct[9] : 0,
                &native_legacy_direct ? native_legacy_direct[13] : 0);
       at = put(out, at, cap, row, sizeof row);
+      if (&native_t970_qos) {
+        snprintf(row, sizeof row, "[dpu qos] st %u was danger %x safe %x creq %x ctl %x vbif %x | underrun flips %u flags %x", native_t970_qos[0],
+                 native_t970_qos[1], native_t970_qos[2], native_t970_qos[3], native_t970_qos[4], native_t970_qos[5], native_t970_qos[6],
+                 native_t970_qos[7]);
+        at = put(out, at, cap, row, sizeof row);
+      }
       if (&native_t970_swapfmt) {
         const uint32_t f = native_t970_swapfmt[0];
         snprintf(row, sizeof row, "[swapfmt] last %c%c%c%c xr10 %u half %u 4byte %u offer-refused %u", (char)(f >> 24), (char)(f >> 16),
@@ -984,10 +1025,10 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
       static uint32_t noted6;
       const uint32_t m = native_wifi_note_n;
       uint32_t j = noted6;
-      if (m - j > 128) j = m - 128;
+      if (m - j > 32) j = m - 32;
       for (uint32_t k = 0; j < m && k < 40; ++j, ++k) {
         char line[124];
-        snprintf(line, sizeof line, "[wifi-msg] %.110s", native_wifi_note[j % 128]);
+        snprintf(line, sizeof line, "[wifi-msg] %.110s", native_wifi_note[j % 32]);
         at = put(out, at, cap, line, sizeof line);
       }
       noted6 = j;
@@ -999,7 +1040,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
       if (n - i > 20) i = n - 20;   // only the newest 20 of the full ring: the notices above carry the rest
       for (; i < n; ++i) {
         char line[124];
-        snprintf(line, sizeof line, "[wifi-log] %.110s", native_wifi_text[i % 512]);
+        snprintf(line, sizeof line, "[wifi-log] %.110s", native_wifi_text[i % 64]);
         at = put(out, at, cap, line, sizeof line);
       }
       shown6 = i;
@@ -1153,6 +1194,55 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
              &native_gop_gpu_abandoned ? native_gop_gpu_abandoned : 0);
     at = put(out, at, cap, row, sizeof row);
   }
+  if (boot_log_pon_reason[0]) {
+    at = put(out, at, cap, "[pon]", 6);
+    at = put(out, at, cap, boot_log_pon_reason, sizeof boot_log_pon_reason);
+  }
+  if (boot_log_imem_dump[0]) {
+    at = put(out, at, cap, "[imem]", 7);
+    at = put(out, at, cap, boot_log_imem_dump, sizeof boot_log_imem_dump);
+  }
+  if (boot_log_dump_table[0]) {
+    at = put(out, at, cap, "[dumptbl]", 10);
+    at = put(out, at, cap, boot_log_dump_table, sizeof boot_log_dump_table);
+  }
+  // gts7xlwifi: whether the kernel itself asked for the reset. ShengPlatformPower.cpp records the
+  // PE_halt_restart type it was handed in [0] and the SMC's return in [1], and ORs 0x100 into [0] when
+  // the shutdown failsafe made the call. Non-zero means a software-initiated halt or restart -- a
+  // shutdown path ran -- and not the hardware fault every theory so far has assumed. Zero rules that
+  // out, which is worth as much: the APSS watchdog row below reads 0 too, so the cause is elsewhere.
+  {
+    extern volatile uint64_t t970_halt_restart_seen[2] __attribute__((weak_import));
+    char row[120];
+    if (&t970_halt_restart_seen[0]) {
+      snprintf(row, sizeof row, "[halt] type %llx smc %llx (non-zero = the kernel asked for this reset)",
+               t970_halt_restart_seen[0], t970_halt_restart_seen[1]);
+      at = put(out, at, cap, row, sizeof row);
+    }
+  }
+  // gts7xlwifi: the apps SMMU's global fault state (apps_smmu@15000000, SMMUv2: sCR0 0x0, sGFAR
+  // 0x40/0x44, sGFSR 0x48, sGFSYNR0/1/2 0x50/0x54/0x58). Read-only.
+  //
+  // The PMIC says it did not cause the reset: fault, poff and warm all read 0, so no hardware fault
+  // and no power-off event. The kernel did not ask for it either, and the APSS watchdog is disabled.
+  // That leaves a reset from inside the SoC, and an unhandled external abort looks exactly like what
+  // this board does -- instant, no panic, no PMIC event. This board hands off with sCR0 USFCFG=1, so
+  // a stream with no stream-match entry faults, and the Data mount is the first thing to start fresh
+  // DMA. A non-zero sGFSR here, with the faulting stream in sGFSYNR1 and the address in sGFAR, would
+  // name it.
+  {
+    static volatile uint8_t *smmu;
+    char row[160];
+    if (!smmu) smmu = (volatile uint8_t *)ml_io_map(0x15000000, 0x1000);
+    if (smmu) {
+      snprintf(row, sizeof row, "[smmu] scr0 %08x gfsr %08x syn %08x/%08x/%08x gfar %08x%08x",
+               *(volatile uint32_t *)(smmu + 0x00), *(volatile uint32_t *)(smmu + 0x48),
+               *(volatile uint32_t *)(smmu + 0x50), *(volatile uint32_t *)(smmu + 0x54),
+               *(volatile uint32_t *)(smmu + 0x58), *(volatile uint32_t *)(smmu + 0x44),
+               *(volatile uint32_t *)(smmu + 0x40));
+      at = put(out, at, cap, row, sizeof row);
+    }
+  }
   // gts7xlwifi: the APSS watchdog (live FDT qcom,msm-watchdog 0x17c10000; msm_watchdog.c: RST 0x4, EN 0x8, STS 0xc, BARK 0x10,
   // BITE 0x14). firmware-t970 clears EN early; this shows whether anything turned it back on before an unexplained reset.
   {
@@ -1222,6 +1312,12 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     for (unsigned c = 0; c < 8 && n < sizeof row; ++c)
       n += (size_t)snprintf(row + n, sizeof row - n, " c%u:t%u/i%u", c, t970_core_timer[c], t970_core_sgi[c]);
     at = put(out, at, cap, row, sizeof row);
+    // Whose timers woke the cores since the last page.
+    if (&t970_wake_rows) {
+      static char wakes[18][120];
+      const unsigned count = t970_wake_rows(wakes, 18);
+      for (unsigned i = 0; i < count; ++i) at = put(out, at, cap, wakes[i], sizeof wakes[i]);
+    }
     if (&t970_core_phase) {
       n = (size_t)snprintf(row, sizeof row, "[cpu irq] prevlog %u |", boot_log_previous_copied);
       for (unsigned c = 0; c < 8 && n < sizeof row; ++c)
@@ -1270,6 +1366,30 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     at = put(out, at, cap, row, sizeof row);
   }
   // IBs per GPU submission: submissions, IBs, the most in one, and those with more than 16 (a frame used to be split at 16).
+  if (&native_t970_gpu_time) {
+    // name/queue: jobs, mean and longest GPU ms*100, mean wait for the GPU, jobs without an end time.
+    char row[400];
+    size_t used = (size_t)snprintf(row, sizeof row, "[gpu time] clock %uMHz", &native_t970_gpu_khz ? native_t970_gpu_khz / 1000 : 0);
+    for (unsigned k = 0; k < 8 && used < sizeof row; ++k) {
+      const volatile uint64_t *r = native_t970_gpu_time[k];
+      if (!r[1]) continue;
+      char name[17] = "other";
+      if (r[0]) proc_name((int)(uint32_t)r[0], name, sizeof name);
+      used += (size_t)snprintf(row + used, sizeof row - used, " | %.12s/%u n%llu us%llu max%llu wait%llu miss%llu", name, (unsigned)(r[0] >> 32),
+                               r[1], r[2], r[3], r[4], r[5]);
+    }
+    at = put(out, at, cap, row, sizeof row);
+  }
+  if (&native_t970_frame && &native_legacy_direct) {
+    char row[300];
+    snprintf(row, sizeof row, "[frame time] frames %u compose us%u max%u over33 %u | gpu wait n%u us%u max%u | latch us%u max%u late%u | fmt 8bit %u cmp %u half %u refused %u:%x",
+             native_t970_frame[0], native_t970_frame[1], native_t970_frame[2], native_t970_frame[3], native_legacy_direct[9], native_legacy_direct[10],
+             native_legacy_direct[11], native_legacy_direct[5], native_legacy_direct[4], native_legacy_direct[3],
+             &native_legacy_formats ? native_legacy_formats[0] : 0, &native_legacy_formats ? native_legacy_formats[1] : 0,
+             &native_legacy_formats ? native_legacy_formats[2] : 0, &native_legacy_formats ? native_legacy_formats[3] : 0,
+             &native_legacy_formats ? native_legacy_formats[4] : 0);
+    at = put(out, at, cap, row, sizeof row);
+  }
   if (&native_adreno_submit_ibs) {
     char row[120];
     snprintf(row, sizeof row, "[gpu ibs] submissions=%u ibs=%u max=%u over16=%u", native_adreno_submit_ibs[0], native_adreno_submit_ibs[1],
@@ -1292,7 +1412,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
   // CPU clusters and L3 as voted (CpuFreqProbe, refreshed every round) and the GPU's initial HFI perf/bandwidth vote.
   if (&native_cpufreq_row && native_cpufreq_row[0]) {
     char row[200];
-    snprintf(row, sizeof row, "[clocks] %.118s | gpu perf %u bw %u", native_cpufreq_row, &native_gpu_perf_vote ? native_gpu_perf_vote[0] : 0,
+    snprintf(row, sizeof row, "[clocks] %.170s | gpu perf %u bw %u", native_cpufreq_row, &native_gpu_perf_vote ? native_gpu_perf_vote[0] : 0,
              &native_gpu_perf_vote ? native_gpu_perf_vote[1] : 0);
     at = put(out, at, cap, row, sizeof row);
   }
@@ -1406,10 +1526,10 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
         static uint32_t shown;
         const uint32_t n = native_wifi_text_n;
         uint32_t i = shown;
-        if (n - i > 512) i = n - 512;
+        if (n - i > 64) i = n - 64;
         for (uint32_t k = 0; i < n && k < 100; ++i, ++k) {
           char line[124];
-          snprintf(line, sizeof line, "[wifi-log] %.110s", native_wifi_text[i % 512]);
+          snprintf(line, sizeof line, "[wifi-log] %.110s", native_wifi_text[i % 64]);
           at = put(out, at, cap, line, sizeof line);
         }
         shown = i;
@@ -1418,10 +1538,10 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
           static uint32_t noted;
           const uint32_t m = native_wifi_note_n;
           uint32_t j = noted;
-          if (m - j > 128) j = m - 128;
+          if (m - j > 32) j = m - 32;
           for (uint32_t k = 0; j < m && k < 40; ++j, ++k) {
             char line[124];
-            snprintf(line, sizeof line, "[wifi-msg] %.110s", native_wifi_note[j % 128]);
+            snprintf(line, sizeof line, "[wifi-msg] %.110s", native_wifi_note[j % 32]);
             at = put(out, at, cap, line, sizeof line);
           }
           noted = j;
@@ -2119,7 +2239,7 @@ static void writer(void *arg, wait_result_t result) {
   // The window exists once NativeUfs has read the root layout; until then the open is refused ("no root layout").
   while (!native_ufs_log_open(&first, &blocks, &why)) {
     if (strcmp(why, "no root layout")) {boot_log_state = 3; return;}
-    IOSleep(1000);
+    IOSleep(20);   // a second here lost the start of the log
   }
   boot_log_first_lba = first;
   /* Put the previous run's log back on the console before the new header replaces it. An
@@ -2139,9 +2259,11 @@ static void writer(void *arg, wait_result_t result) {
         previous.slot_count && previous.slots_written && previous.slot_blocks == LogSlotBlocks) {
       uint32_t slot = (previous.slots_written - 1u) % previous.slot_count;
       /* Sized to exactly what the block read writes: LogSlotBlocks * LogBlock bytes. */
-      static char previous_slot[LogSlotBlocks * LogBlock];
-      if (native_ufs_log_read(LogSlotFirst + (uint64_t)slot * LogSlotBlocks, LogSlotBlocks, previous_slot)) {
-        size_t end = sizeof previous_slot;
+      /* iPadOS 27: allocated, the native __DATA has to fit into 1.9 MiB of the fileset. */
+      const size_t previous_bytes = LogSlotBlocks * LogBlock;
+      char *previous_slot = (char *)IOMallocAligned(previous_bytes, LogBlock);
+      if (previous_slot && native_ufs_log_read(LogSlotFirst + (uint64_t)slot * LogSlotBlocks, LogSlotBlocks, previous_slot)) {
+        size_t end = previous_bytes;
         while (end && previous_slot[end - 1] == 0) --end;
         size_t begin = end > 1536 ? end - 1536 : 0;
         if (&qcom_usb_debug_write) {
@@ -2153,6 +2275,7 @@ static void writer(void *arg, wait_result_t result) {
           if (end > begin) qcom_usb_debug_write(previous_slot + begin, end - begin);
         }
       }
+      if (previous_slot) IOFreeAligned(previous_slot, previous_bytes);
     }
   }
   const uint32_t slot_count = (uint32_t)((blocks - LogSlotFirst) / LogSlotBlocks);
@@ -2174,13 +2297,14 @@ static void writer(void *arg, wait_result_t result) {
     if (!native_ufs_log_read_bytes(0, sizeof previous, &previous)) boot_log_previous_copied = 0xe0000003u;
     else if (memcmp(previous.magic, "SHLOG001", 8) != 0 || !previous.slots_written) boot_log_previous_copied = 0xe0000004u;
     else {
-      static char copy[64 * LogBlock];
+      char *copy = (char *)IOMallocAligned(64 * LogBlock, LogBlock);
       uint32_t copied = 0;
-      for (uint64_t at = 0; at < blocks; at += 64) {
+      for (uint64_t at = 0; copy && at < blocks; at += 64) {
         const uint32_t n = (uint32_t)(blocks - at < 64 ? blocks - at : 64);
         if (!native_ufs_log_read(at, n, copy) || !native_ufs_export_write(at, n, copy)) break;
         copied += n;
       }
+      if (copy) IOFreeAligned(copy, 64 * LogBlock);
       boot_log_previous_copied = copied;
     }
   }
@@ -2202,6 +2326,17 @@ static void writer(void *arg, wait_result_t result) {
   uint32_t diag_at = 0;
   if (&boot_diag_scan && &boot_diag_stream) PE_parse_boot_argn("diag-export", &diag_at, sizeof diag_at);
   uint32_t errors = 0;
+  // log-period-ms=<ms>: how long the writer sleeps between rounds. The default 2000 ms was
+  // enough while the question was whether the log ran at all. On this board the boot ends in a
+  // hard reset roughly 2 s after the first round lands, so at 2000 ms the newest slot on the
+  // medium is always the oldest state we have: everything after SMP bring-up is lost. A shorter
+  // period costs one 64 KiB slot plus one 128 KiB msgbuf write per round and buys the last
+  // seconds before the reset. Clamped to 100..10000 ms; anything outside keeps the default.
+  uint32_t log_period_ms = LogPeriodMs;
+  {
+    uint32_t v = 0;
+    if (PE_parse_boot_argn("log-period-ms", &v, sizeof v) && v >= 10 && v <= 10000) log_period_ms = v;
+  }
   boot_log_state = 2;
   for (;;) {
     const unsigned now = (unsigned)((log_ticks() - start) / f);
@@ -2245,7 +2380,7 @@ static void writer(void *arg, wait_result_t result) {
     if (errors >= LogMaxErrors) {boot_log_state = 3; return;}
     if (h.gpt_last != h.gpt_open) {boot_log_state = 4; return;}
     log_phase = 9;
-    IOSleep(LogPeriodMs);
+    IOSleep(log_period_ms);
     log_phase = 10;   // woke; anything still at 9 is inside the sleep, anything at 10 is compose
   }
 }
@@ -2271,6 +2406,21 @@ void boot_log_tick(unsigned now) {
       if (&boot_reset_probe) (void)boot_reset_probe(boot_log_reset_probe_text, sizeof boot_log_reset_probe_text);
       if (&boot_reset_mark_bootloader) boot_reset_mark_bootloader(boot_log_reset_mark, sizeof boot_log_reset_mark);
       if (&boot_reset_watchdog) boot_reset_watchdog(autoreset + 60, boot_log_reset_watchdog, sizeof boot_log_reset_watchdog);
+    }
+    // t970-pon-reason=1: read the PMIC's latched reason for the PREVIOUS boot's reset, once.
+    // Deliberately not under "autoreset": that path also marks and arms things, and this only reads.
+    {
+      uint32_t want = 0;
+      if (PE_parse_boot_argn("t970-pon-reason", &want, sizeof want) && want == 1 && &boot_reset_pon_reason)
+        (void)boot_reset_pon_reason(boot_log_pon_reason, sizeof boot_log_pon_reason);
+      uint32_t imem = 0;
+      if (PE_parse_boot_argn("t970-imem-dump", &imem, sizeof imem) && imem == 1 && &boot_reset_imem_dump)
+        (void)boot_reset_imem_dump(boot_log_imem_dump, sizeof boot_log_imem_dump);
+      // t970-dump-table=1: follow IMEM's mem_dump_table pointer and walk the Qualcomm
+      // memory-dump table two levels deep, once. Read-only; see BootReset.c for why.
+      uint32_t table = 0;
+      if (PE_parse_boot_argn("t970-dump-table", &table, sizeof table) && table >= 1 && table <= 2 && &boot_reset_dump_table)
+        (void)boot_reset_dump_table(boot_log_dump_table, sizeof boot_log_dump_table);
     }
     uint32_t mode = 0;
     if (PE_parse_boot_argn("log", &mode, sizeof mode) && mode == 1 &&

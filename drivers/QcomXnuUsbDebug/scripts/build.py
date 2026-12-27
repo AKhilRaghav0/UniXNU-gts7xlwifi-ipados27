@@ -111,10 +111,12 @@ def main():
         archive = out / 'libQcomXnuUsbDebug.a'
         def symbols(mode):
             lines = subprocess.check_output([nm, mode, '--extern-only', str(archive)], text=True).splitlines()
-            return {line.split()[-1] for line in lines if line.strip() and not line.endswith(':')}
+            names = {line.split()[-1] for line in lines if line.strip() and not line.endswith(':')}
+            # arm64e: a signed pointer to symbol _X is listed as l_X.ptrauth; audit it as _X.
+            return {n[1:-len('.ptrauth')] if n.startswith('l_') and n.endswith('.ptrauth') else n for n in names}
         defined = symbols('--defined-only')
         external = symbols('--undefined-only') - defined
-        allowed = {'_PE_halt_restart', '_PE_parse_boot_argn', '_cpu_number', '_master_cpu',
+        allowed = {'_PE_halt_restart', '_PE_parse_boot_argn', '_cpu_number', '_boot_cpu_id',
                    '_ml_io_map', '_ml_static_vtop', '___stack_chk_guard', '___stack_chk_fail',
                    '_bzero', '_memcpy', '_memset',
                    # Optional: the refusal report goes to the board's diagnostic page when the

@@ -56,6 +56,71 @@ static void peekFetch(const NativeAdrenoVm *vm,uint64_t fetch,volatile uint32_t 
     slot[0]=0xffff0000u+before;
     for(unsigned i=0;i<16;++i)slot[1+i]=words[i];
 }
+/* gts7xlwifi: the last three GPU page faults, kept apart from native_adreno_stall (any later slow job overwrites that one). The A650 has no BV
+ * thread: the BV registers stallState reads are the A740's, so its IB2 was never recorded. Here IB2 comes from CP_IB2_BASE/REM (0x92b..0x92d).
+ * [0] fault number (0: empty), [1] FSR, [2..3] FAR, [4] ASID, [5] uptime s, [6] fence, [7..8] IB1 start, [9] IB1 dwords, [10] IB1 left,
+ * [11..12] IB2 start, [13] IB2 dwords (0: its packet was not found), [14] IB2 left, [15] next map handle when the job was submitted, then the
+ * handles mapped at [16] IB1, [17] IB2, [18] the FAR's low word + 0x20000000, [19] the FAR's low word; [20]/[21] the dword index + 1 in IB1/IB2 where an
+ * address within 4 KiB of the FAR stands as it is (0: none in the 4096 dwords up to where the CP is), [22] first dword and [23..38] 16 dwords
+ * of IB1 there, [39] and [40..55] the same for IB2, [56..59] what the address of [18] holds, [60..63] the 4 dwords before the address found. */
+extern "C" {volatile uint32_t native_t970_fault_dump[3][64];volatile uint32_t native_t970_fault_dumps;
+    extern uint32_t native_t970_gpu_fault[13] __attribute__((weak_import));}
+static uint32_t rawFar(const NativeAdrenoVm *vm,uint64_t start,uint32_t size,uint32_t left,uint64_t far,volatile uint32_t *before)
+{
+    const uint32_t reached=left<=size?size-left:size,from=reached>4096?reached-4096:0;
+    uint32_t last[4]={},low=0;bool have=false;
+    for(uint32_t at=from;at<reached;at+=16) {
+        uint32_t w[16]={};
+        const uint32_t count=reached-at<16?reached-at:16;
+        if(vm->peekWordsUncached(start+4ull*at,w,count))return 0;
+        for(uint32_t i=0;i<count;++i) {
+            /* low word first; the CP's addresses take 49 bits at most, the bits above are flags of some packets */
+            if(have && (w[i]&0x1ffffu)==(uint32_t)(far>>32) && (low^(uint32_t)far)<4096) {
+                for(unsigned k=0;k<4;++k)before[k]=last[k];
+                return at+i;   /* the low word's index + 1 */
+            }
+            if(have) {last[0]=last[1];last[1]=last[2];last[2]=last[3];last[3]=low;}
+            low=w[i];have=true;
+        }
+    }
+    return 0;
+}
+static void noteFault(const NativeAdrenoVm *vm,const uint32_t fault[4],const uint32_t *words,uint32_t fence,uint64_t ib1,uint32_t size1,
+    uint32_t job_next)
+{
+    static uint32_t seen;
+    const uint32_t *g=&native_t970_gpu_fault?native_t970_gpu_fault:nullptr;
+    const bool latched=(fault[0]&0xc00001feu)!=0;
+    const uint32_t number=(g?g[0]:0)+(latched?1:0);
+    if(!number || number==seen)return;
+    seen=number;
+    volatile uint32_t *d=native_t970_fault_dump[native_t970_fault_dumps%3];
+    for(unsigned i=0;i<64;++i)d[i]=0;
+    const uint64_t far=latched || !g?(uint64_t)fault[2]<<32|fault[1]:(uint64_t)g[3]<<32|g[2];
+    d[1]=latched || !g?fault[0]:g[1];d[2]=(uint32_t)far;d[3]=(uint32_t)(far>>32);d[4]=latched || !g?0:g[7];d[5]=latched || !g?0:g[8];d[6]=fence;
+    d[7]=(uint32_t)ib1;d[8]=(uint32_t)(ib1>>32);d[9]=size1;d[10]=words[12];
+    const uint64_t ib2=(uint64_t)words[14]<<32|words[13];
+    d[11]=words[13];d[12]=words[14];d[14]=words[15];d[15]=job_next;
+    /* IB2's length: from the newest CP_INDIRECT_BUFFER (0x3f) naming it in the 64 dwords before the CP's place in IB1. */
+    const uint32_t reached=words[12]<=size1?size1-words[12]:size1,from=reached>64?reached-64:0;
+    uint32_t w[64]={},size2=0;
+    if(ib1 && ib2 && reached-from>=4 && !vm->peekWordsUncached(ib1+4ull*from,w,reached-from))
+        for(uint32_t i=0;i+3<reached-from;++i)
+            if((w[i]>>28)==7u && ((w[i]>>16)&0x7fu)==0x3fu && (w[i]&0x3fffu)==3 && w[i+1]==words[13] && w[i+2]==words[14])size2=w[i+3]&0xfffffu;
+    d[13]=size2;
+    d[16]=(uint32_t)vm->handleAt(ib1);d[17]=ib2?(uint32_t)vm->handleAt(ib2):0;
+    /* All nine faults seen up to 2026-12-26 were a mapped address less the window's start (0x20000000), most with bit 32 set on top. */
+    const uint64_t meant=(uint64_t)(uint32_t)far+0x20000000ull;
+    d[18]=(uint32_t)vm->handleAt(meant);d[19]=(uint32_t)vm->handleAt((uint32_t)far);
+    if(ib1)peekIb(vm,ib1,size1,words[12],&d[22]);
+    if(ib2) {if(size2)peekIb(vm,ib2,size2,words[15],&d[39]);else peekFetch(vm,ib2,&d[39]);}
+    uint32_t t[4]={};
+    if(d[18] && !vm->peekWordsUncached(meant&~3ull,t,4))for(unsigned i=0;i<4;++i)d[56+i]=t[i];
+    if(ib1)d[20]=rawFar(vm,ib1,size1,words[12],far,&d[60]);
+    if(ib2 && size2 && !d[20])d[21]=rawFar(vm,ib2,size2,words[15],far,&d[60]);
+    __asm__ volatile("dmb ish" ::: "memory");
+    d[0]=number;native_t970_fault_dumps=native_t970_fault_dumps+1;
+}
 static uint32_t stall_fence,stall_timeouts,stall_stage;   /* stage: 0 none yet, 1 write pointer given again, 2 translations dropped, 3 bus drained */
 static uint64_t stall_began_us,stall_last_us;   /* the fence's first and latest timed-out wait */
 /* How long fences stayed pending from their first timed-out wait to their last: [i] under 1 << i ms for i < 7, [7] 64 ms or more. */
@@ -340,6 +405,24 @@ IOReturn NativeAdrenoSubmit::setPreemption(NativeAdrenoRing *high,NativeAdrenoRi
     preempt_on_=true;
     return kIOReturnSuccess;
 }
+/* gts7xlwifi: GPU time per submitting process and queue: [0] pid | queue << 32, [1] jobs, [2] us on the GPU, [3] the longest, [4] us from
+ * submission to the GPU's start on it, [5] jobs whose end was not seen. A job runs from its submission or the end of the job before it,
+ * whichever is later, to its interrupt (native_t970_gpu_done). Row 7 takes every client that found no row. */
+extern "C" {volatile uint64_t native_t970_gpu_time[8][6];}
+extern "C" volatile uint64_t native_t970_gpu_done[64][2] __attribute__((weak_import));
+static void noteGpuTime(uint32_t owner,uint32_t queue,uint32_t fence,uint64_t submitted)
+{
+    if(!&native_t970_gpu_done || !owner || !submitted)return;
+    const uint64_t key=(uint64_t)owner|(uint64_t)queue<<32;
+    unsigned k=0;while(k<7 && native_t970_gpu_time[k][0] && native_t970_gpu_time[k][0]!=key)++k;
+    volatile uint64_t *row=native_t970_gpu_time[k];
+    if(k<7)row[0]=key;
+    row[1]=row[1]+1;
+    const volatile uint64_t *mine=native_t970_gpu_done[fence&63],*before=native_t970_gpu_done[(fence-1)&63];
+    if(mine[0]!=fence || before[0]!=fence-1 || mine[1]<submitted) {row[5]=row[5]+1;return;}
+    const uint64_t start=before[1]>submitted?before[1]:submitted,us=mine[1]>start?mine[1]-start:0;
+    row[2]=row[2]+us;row[4]=row[4]+(start-submitted);if(us>row[3])row[3]=us;
+}
 IOReturn NativeAdrenoSubmit::release(Job &job)
 {
     IOReturn status=kIOReturnSuccess;
@@ -350,6 +433,7 @@ IOReturn NativeAdrenoSubmit::release(Job &job)
     }
     if(status)return poison();
     if(vm->acquireImported())return poison();
+    noteGpuTime((uint32_t)job.owner,(uint32_t)job.queue,job.fence,job.submit_us);
     {
         uint64_t start=0,end=0;
         NativeAdrenoRing *r=ringOfFence(job.fence);
@@ -695,6 +779,11 @@ void NativeAdrenoSubmit::noteStall(uint32_t observed,const NativeAdrenoRingClock
         native_adreno_stall_mem[56]=(uint32_t)space->handleAt(brIb);
         native_adreno_stall_mem[57]=(uint32_t)space->handleAt(bvIb);
         native_adreno_stall_mem[58]=(uint32_t)space->handleAt((uint64_t)words[21]<<32|words[20]);
+    }
+    {
+        uint64_t start=0;uint32_t dwords=0;
+        if(stalled->ibBefore(words[8],&start,&dwords)) {start=0;dwords=0;}
+        noteFault(space,fault,words,next,start,dwords,job?(uint32_t)job->vm_next:0);
     }
     for(uint32_t i=0;i<NativeAdrenoRingStallWords;++i)native_adreno_stall[2+i]=words[i];
     native_adreno_stall[1]=stall_timeouts;

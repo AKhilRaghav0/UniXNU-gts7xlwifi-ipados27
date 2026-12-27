@@ -1,0 +1,90 @@
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -1449,6 +1449,46 @@
+ }
+ #endif
+ 
++#if !CONFIG_CSR
++/* Apollo owner-authenticated cache carrier, xnu-12377.121.6.
++ * Adapted from the existing offline owner carrier, retaining UID/MAC/code-sign checks. */
++extern void bootlog_stage(const char *);
++static boolean_t
++apollo_owner_shared_cache_carrier(vnode_t process_root, vnode_t file)
++{
++	extern int native_sm8250_ufs_authenticates_root(dev_t);
++	extern int native_sm8250_ufs_authenticates_systemos(dev_t);
++	extern int native_sm8250_ufs_systemos_device(dev_t *, char *, size_t);
++	int requested = 0;
++	PE_parse_boot_argn("apollo-owner-cache", &requested, sizeof(requested));
++	if (requested != 1 || process_root != rootvnode || !file || vnode_vtype(file) != VREG) return FALSE;
++	mount_t os_mount = vnode_mount(process_root), cache_mount = vnode_mount(file);
++	if (!os_mount || !cache_mount || os_mount == cache_mount ||
++	    !(vfs_flags(os_mount) & MNT_RDONLY) || !(vfs_flags(cache_mount) & MNT_RDONLY) ||
++	    strcmp(vfs_statfs(os_mount)->f_fstypename, "apfs") ||
++	    strcmp(vfs_statfs(cache_mount)->f_fstypename, "apfs")) return FALSE;
++	vnode_t device = vfs_devvp(os_mount);
++	dev_t os = device ? vnode_specrdev(device) : NODEV;
++	if (device) vnode_put(device);
++	device = vfs_devvp(cache_mount);
++	dev_t cache = device ? vnode_specrdev(device) : NODEV;
++	if (device) vnode_put(device);
++	dev_t selected = NODEV; char path[64];
++	if (!native_sm8250_ufs_authenticates_root(os) ||
++	    !native_sm8250_ufs_systemos_device(&selected, path, sizeof(path)) || selected != cache ||
++	    !native_sm8250_ufs_authenticates_systemos(cache)) return FALSE;
++	vnode_t directory = NULLVP;
++	if (vnode_lookup("/private/preboot/System/Library/Caches/com.apple.dyld", 0,
++	    &directory, vfs_context_current())) return FALSE;
++	boolean_t authorized = vnode_vtype(directory) == VDIR && vnode_mount(directory) == cache_mount &&
++	    vnode_parent(file) == directory;
++	vnode_put(directory);
++	bootlog_stage(authorized ? "Apollo cache carrier: authenticated exact directory" :
++	    "Apollo cache carrier: wrong directory refused");
++	return authorized;
++}
++#endif
++
+ /*
+  * Setup part of _shared_region_map_and_slide().
+  * It had to be broken out of _shared_region_map_and_slide() to
+@@ -1724,6 +1764,8 @@
+ 			goto done;
+ 		}
+ 		if (va.va_uid != 0) {
++			extern void bootlog_stage(const char *);
++			char line[96]; snprintf(line, sizeof(line), "Apollo cache refusal: uid=%u", va.va_uid); bootlog_stage(line);
+ 			SHARED_REGION_TRACE_ERROR(
+ 				("shared_region: %p [%d(%s)] map(%p:'%s'): "
+ 				"owned by uid=%d instead of 0\n",
+@@ -1781,10 +1823,12 @@
+ 		 * is either on the root volume or in the preboot cryptex volume.
+ 		 */
+ 		assert(rdir_vp != NULL);
++		boolean_t apollo_carrier = FALSE;
+ #if defined(XNU_OWNER_CACHE_CARRIER) && XNU_OWNER_CACHE_CARRIER
+ 		boolean_t owner_carrier = FALSE;
+ #endif
+ 		if (srfmp->vp->v_mount != rdir_vp->v_mount) {
++			apollo_carrier = apollo_owner_shared_cache_carrier(rdir_vp, srfmp->vp);
+ #if defined(XNU_OWNER_CACHE_CARRIER) && XNU_OWNER_CACHE_CARRIER
+ 			owner_carrier = native_owner_shared_cache_carrier(rdir_vp, srfmp->vp);
+ #endif
+@@ -1795,7 +1839,7 @@
+ #define PREBOOT_CRYPTEX_PATH "/private/preboot/Cryptexes"
+ #endif
+ 			error = vnode_lookup(PREBOOT_CRYPTEX_PATH, 0, &preboot_vp, vfs_context_current());
+-			if ((error || srfmp->vp->v_mount != preboot_vp->v_mount)
++			if ((error || srfmp->vp->v_mount != preboot_vp->v_mount) && !apollo_carrier
+ #if defined(XNU_OWNER_CACHE_CARRIER) && XNU_OWNER_CACHE_CARRIER
+ 			    && !owner_carrier
+ #endif
+@@ -1819,6 +1863,9 @@
+ #endif /* CONFIG_CSR */
+ 
+ 		if (scdir_enforce
++#if !CONFIG_CSR
++		    && !apollo_carrier
++#endif
+ #if defined(XNU_OWNER_CACHE_CARRIER) && XNU_OWNER_CACHE_CARRIER && !CONFIG_CSR
+ 		    && !owner_carrier
+ #endif

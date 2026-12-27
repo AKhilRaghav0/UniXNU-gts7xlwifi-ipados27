@@ -9,8 +9,15 @@
 #include <libkern/crypto/sha2.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_map.h>
+/* Newer XNU keeps the kernel memory and map protection interfaces in these headers. */
+#if __has_include(<vm/vm_kern_xnu.h>)
+#include <vm/vm_kern_xnu.h>
+#endif
+#include <mach/mach_vm.h>
 #include <sys/param.h>
 #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
+extern "C" void boot_progress_stage (const char *);
+
 #include "verified_root.h"
 #include "VerifiedBlockPolicy.h"
 extern "C" {
@@ -87,7 +94,12 @@ extern "C" {
 // Optional passive observer; absent in ordinary builds. It may run while a
 // window lock is held, so its contract forbids blocking or transport access.
 #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
+#if defined(NATIVE_UFS_SOURCE_API) && NATIVE_UFS_SOURCE_API
+// The source runtime archive carries a weak no-op definition (package/SourceStorage.cpp).
+extern "C" void boot_progress_poll (void);
+#else
 extern "C" void boot_progress_poll (void) __attribute__((weak_import));
+#endif
 #endif
 volatile uint32_t native_ufs_probe_calls = 0;
 // The display's stage 1 window (DpuWindow.h, from FFT-infra/NativeUfs-alioth d6bd207: same SM8250 display streams 0x820/0x821 and
@@ -1242,7 +1254,8 @@ uint64_t gLogRegionFirst, gLogRegionBlocks;
 // The reserve at the end of userdata that the Data store stays clear of: the log and its export region sit inside it (log=1), the rest
 // is unused. log-reserve=<MiB>, default 1024; 0 gives all the room to Data and is only accepted with the log off. The store's place
 // depends on it, so an image keeps one value for its whole life (a different value moves the store: the old one is read as blank).
-constexpr uint32_t kDefaultReserveMiB = 1024;
+// gts7xlwifi: super leaves 752 MiB after the root image; 512 holds the log and its export region (288 MiB).
+constexpr uint32_t kDefaultReserveMiB = 512;
 static uint64_t reserveBlocks (void)
 {
   static int64_t cached = -1;
@@ -1317,19 +1330,31 @@ extern "C" int native_ufs_store_read (uint64_t rel, uint32_t blocks, void *dst)
   return 1;
 }
 
-extern "C" int native_ufs_store_write (uint64_t rel, uint32_t blocks, const void *src)
+static int storeWrite (uint64_t rel, uint32_t blocks, const void *src, bool fua)
 {
   if (storeMode () != 2 || !gStoreRegionBlocks || !src || !blocks || rel >= gStoreRegionBlocks ||
       blocks > gStoreRegionBlocks - rel) return 0;
   while (blocks) {
     uint32_t chunk = blocks > kDataMax / 4096 ? static_cast<uint32_t> (kDataMax / 4096) : blocks;
-    // Forced unit access: the block is on the medium when the command completes, so the overlay needs no cache flush.
-    if (hostWrite4k (0, gStoreRegionFirst + rel, chunk, src, true) != kIOReturnSuccess) return 0;
+    if (hostWrite4k (0, gStoreRegionFirst + rel, chunk, src, fua) != kIOReturnSuccess) return 0;
     src = static_cast<const uint8_t *> (src) + chunk * 4096ULL;
     rel += chunk;
     blocks -= chunk;
   }
   return 1;
+}
+
+// Forced unit access: the block is on the medium when the command completes, so the overlay needs no cache flush.
+extern "C" int native_ufs_store_write (uint64_t rel, uint32_t blocks, const void *src)
+{
+  return storeWrite (rel, blocks, src, true);
+}
+
+// Write back: the block may stay in the device's cache until native_ufs_store_sync (NativeRamBlock flushStore). LinkStubs.c has a
+// weak stand-in that only answers "failed"; without this definition every write to Data returned an I/O error.
+extern "C" int native_ufs_store_write_cached (uint64_t rel, uint32_t blocks, const void *src)
+{
+  return storeWrite (rel, blocks, src, false);
 }
 
 extern "C" int native_ufs_store_sync (void)
@@ -2091,6 +2116,45 @@ bool NativeUfsBlock::configure (const char *name, uint64_t absoluteOffset, uint6
 #endif
 }
 
+// Data objects of the root image (version 2 manifest), recorded by startRoot before windows are configured.
+static RootWindow gRootObject[4];
+static uint32_t gRootObjects;
+static uint64_t gRootObjectBase;
+
+#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
+
+// The LUN 0 block of the root image object "<window>.vroot", the hash table of a header-only policy, whose size must be tableBytes.
+static bool policyTableLba (const char *window, uint64_t tableBytes, uint64_t *lba)
+{
+  char name[32];
+  if (snprintf (name, sizeof (name), "%s.vroot", window) >= static_cast<int> (sizeof (name))) return false;
+  const RootWindow *object = nullptr;
+  for (unsigned i = 0; i < gRootObjects; ++i)
+    if (!strcmp (gRootObject[i].name, name)) object = &gRootObject[i];
+  if (!object || object->size != tableBytes || ((gRootObjectBase + object->offset) & 4095)) return false;
+  *lba = (gRootObjectBase + object->offset) / 4096;
+  return true;
+}
+
+// Read the hash table of a header-only policy into `table`.
+// The bytes are untrusted here; vr_open checks them against the digest in the signed header.
+static bool readPolicyTable (const char *window, uint8_t *table, uint64_t tableBytes)
+{
+  uint64_t lba = 0, done = 0;
+  if (!policyTableLba (window, tableBytes, &lba)) return false;
+  while (done < tableBytes) {
+    uint64_t left = tableBytes - done;
+    uint32_t blocks = static_cast<uint32_t> (left >= kDataMax ? kDataMax / 4096 : (left + 4095) / 4096);
+    if (hostRead4k (0, lba, blocks, gScratch) != kIOReturnSuccess) return false;
+    uint64_t take = left < blocks * 4096ULL ? left : blocks * 4096ULL;
+    memcpy (table + done, gScratch, take);
+    done += take;
+    lba += blocks;
+  }
+  return true;
+}
+#endif
+
 #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
 volatile uint64_t native_ufs_verified_blocks = 0;
 // Time spent hashing/verifying and reading from the UFS transport, in generic-timer ticks (diagnostic only).
@@ -2135,6 +2199,19 @@ bool NativeUfsBlock::configureVerification ()
     gRootDiagnostic.stage = "no capacity-matching policy";
     return false;
   }
+  // A header-only policy carries its hash table in the root image ("<window>.vroot") instead of the boot image.
+  const bool headerOnly = manifestBytes == VR_HEADER_BYTES + VR_SIGNATURE_BYTES;
+  uint64_t hashBytes = 0;
+  if (headerOnly) {
+    uint64_t count = 0;
+    for (unsigned i = 0; i < 8; ++i) count |= static_cast<uint64_t> (manifest[32 + i]) << (8 * i);
+    if (!count || count > (UINT64_MAX - manifestBytes) / 32) {
+      gRootDiagnostic.stage = "policy header block count";
+      return false;
+    }
+    hashBytes = count * 32;
+    manifestBytes += hashBytes;
+  }
   gRootDiagnostic.stage = "policy storage";
   vm_size_t tableBytes = round_page (static_cast<vm_size_t> (manifestBytes));
   if (tableBytes < manifestBytes || tableBytes > UINT64_MAX - 4096) {
@@ -2147,12 +2224,18 @@ bool NativeUfsBlock::configureVerification ()
                   static_cast<kma_flags_t> (KMA_KOBJECT | KMA_DATA), VM_KERN_MEMORY_SECURITY) != KERN_SUCCESS) {
     return false;
   }
-  memcpy (reinterpret_cast<void *> (verifiedStorage), manifest, manifestBytes);
+  memcpy (reinterpret_cast<void *> (verifiedStorage), manifest, manifestBytes - hashBytes);
+  if (headerOnly) {
+    // The bytes are untrusted here; vr_open below checks them against the digest in the signed header.
+    gRootDiagnostic.stage = "policy table object read";
+    if (!readPolicyTable (label, reinterpret_cast<uint8_t *> (verifiedStorage) + VR_HEADER_BYTES + VR_SIGNATURE_BYTES, hashBytes)) {
+      return false;
+    }
+  }
   uint8_t *key = reinterpret_cast<uint8_t *> (verifiedStorage + tableBytes);
   memcpy (key, verified_root_key, VR_KEY_BYTES);
   gRootDiagnostic.stage = "policy read-only protection";
-  if (vm_map_protect (kernel_map, verifiedStorage, verifiedStorage + verifiedStorageBytes,
-                      VM_PROT_READ, TRUE) != KERN_SUCCESS) {
+  if (mach_vm_protect (kernel_map, verifiedStorage, verifiedStorageBytes, TRUE, VM_PROT_READ) != KERN_SUCCESS) {
     return false;
   }
   gRootDiagnostic.stage = "owner signature and hash table";
@@ -2184,9 +2267,47 @@ bool NativeUfsBlock::authenticatesVolume (const char *uuid, uint8_t *manifestDig
   if (manifestDigest) {
     // Hash only the authenticated envelope, excluding allocation padding and the key.
     const uint64_t envelope = VR_HEADER_BYTES + VR_SIGNATURE_BYTES + verified.block_count * 32;
+    // gts7xlwifi: hashing tens of megabytes in one tight loop pulls enough current
+    // to collapse a rail on this board -- the SoC resets with no panic and no
+    // watchdog bite. Lowering the CPU clock lets the loop get further, which is how
+    // the draw was identified. Break the read into chunks and idle between them so
+    // the average draw stays low. t970-hash-chunk is KiB per chunk, t970-hash-pause
+    // is milliseconds of idle after each chunk; chunk=0 restores the single update.
+    // Defaults restore the original single SHA384_Update exactly: chunking and pacing are
+    // opt-in only. They were left on by default while the single-core bootstrap was being
+    // debugged, which silently put every argument-free boot -- including the reference
+    // configuration -- on the 256 KiB path that was measured to kill this board.
+    uint32_t chunkKiB = 0;
+    uint32_t pauseMs = 0;
+    PE_parse_boot_argn ("t970-hash-chunk", &chunkKiB, sizeof (chunkKiB));
+    PE_parse_boot_argn ("t970-hash-pause", &pauseMs, sizeof (pauseMs));
+    if (pauseMs > 1000) pauseMs = 1000;
     SHA384_CTX context;
     SHA384_Init (&context);
-    SHA384_Update (&context, reinterpret_cast<const void *> (verifiedStorage), envelope);
+    if (!chunkKiB) {
+      SHA384_Update (&context, reinterpret_cast<const void *> (verifiedStorage), envelope);
+    } else {
+      const uint64_t chunk = static_cast<uint64_t> (chunkKiB) * 1024;
+      const uint8_t *cursor = reinterpret_cast<const uint8_t *> (verifiedStorage);
+      for (uint64_t done = 0; done < envelope; done += chunk) {
+        uint64_t span = envelope - done;
+        if (span > chunk) span = chunk;
+        SHA384_Update (&context, cursor + done, span);
+        // Report progress in 4 MiB steps. The stage ring keeps the last few
+        // entries, so the log says how many megabytes were hashed before a reset.
+        static const char *const marks[] = {
+          "hash 00MB", "hash 04MB", "hash 08MB", "hash 12MB",
+          "hash 16MB", "hash 20MB", "hash 24MB", "hash 28MB",
+          "hash 32MB", "hash 36MB", "hash 40MB", "hash 44MB",
+          "hash 48MB", "hash 52MB", "hash 56MB", "hash 60MB",
+        };
+        const unsigned step = static_cast<unsigned> ((done + span) >> 22);
+        if (step != static_cast<unsigned> (done >> 22) && step < 16) {
+          boot_progress_stage (marks[step]);
+        }
+        if (pauseMs) IOSleep (pauseMs);
+      }
+    }
     SHA384_Final (manifestDigest, &context);
   }
   return true;
@@ -2275,7 +2396,11 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
         return kIOReturnNotPrivileged;
       }
       __atomic_fetch_add (&native_ufs_verified_blocks, 1, __ATOMIC_RELAXED);
+#if defined(NATIVE_UFS_SOURCE_API) && NATIVE_UFS_SOURCE_API
+      boot_progress_poll ();
+#else
       if (boot_progress_poll) boot_progress_poll ();
+#endif
 #else
       (void) index; (void) data; (void) length;
 #endif
@@ -2941,6 +3066,9 @@ bool NativeUfs::startRoot (IOService *provider)
   gStoreGeometry = { true, layout->userdataFirst, layout->userdataLast, layout->imageBytes, layout->gptEntriesLba,
                      layout->gptHeaderCrc, layout->gptEntriesCrc, layout->gptEntryCount, layout->logFirst, layout->logLast };
   const char *names[4] = {};
+  gRootObjects = layout->objects;
+  gRootObjectBase = layout->userdataFirst * 4096ULL;
+  for (unsigned i = 0; i < layout->objects && i < 4; ++i) gRootObject[i] = layout->object[i];
   for (unsigned i = 0; i < layout->windows; ++i) names[i] = layout->window[i].name;
   if (!ufsBuildRootPlan (names, layout->windows, gPublicationPlan)) {
     rootDiagnosticFailure ("root windows require distinct OS and SystemOS");
@@ -3042,3 +3170,11 @@ void NativeUfs::stop (IOService *provider)
   fMap.reset ();
   IOService::stop (provider);
 }
+
+#if defined(NATIVE_UFS_SOURCE_API) && NATIVE_UFS_SOURCE_API
+// The source runtime (package/SourceStorage.cpp) owns registration and attachment after IOStorageFamily has loaded.
+extern "C" IOService *native_ufs_source_create (void)
+{
+  return new NativeUfs;
+}
+#endif

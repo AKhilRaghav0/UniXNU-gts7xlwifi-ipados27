@@ -1,0 +1,20 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9195,6 +9195,8 @@
+ }
+ #endif
+ 
++#include "apollo_ram_data_mount.inc"
++
+ /* Canonical standalone-library view; native bindfs keeps both layers read-only. */
+ static int
+ apollo_owner_libraries_prepare(proc_t p, user_addr_t scratch, mount_t cache_mount, dev_t selected, dev_t root_device)
+@@ -9410,6 +9412,8 @@
+ 	user_addr_t init_envp = USER_ADDR_NULL;
+ 	int apollo_cache_error = apollo_owner_cache_prepare(p, (user_addr_t)scratch_addr, &init_envp);
+ 	if (apollo_cache_error) panic("Apollo authenticated SystemOS mount failed: %d", apollo_cache_error);
++	int apollo_data_error = apollo_ram_data_prepare(p, (user_addr_t)scratch_addr);
++	if (apollo_data_error) panic("Apollo volatile Data mount failed: %d", apollo_data_error);
+ #if defined(XNU_OWNER_CACHE_MOUNT) && XNU_OWNER_CACHE_MOUNT
+ 	boot_progress_stage("SystemOS mount enter");
+ 	int cache_error = native_owner_cache_prepare(p, (user_addr_t)scratch_addr, &init_envp);

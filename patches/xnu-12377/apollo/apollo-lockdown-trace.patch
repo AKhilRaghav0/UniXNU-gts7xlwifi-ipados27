@@ -1,0 +1,205 @@
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index f2e883b..b6d2316 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -26,6 +26,7 @@
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
+ 
++#include <arm64/bootlog.h>
+ #include <mach_kdp.h>
+ #include <debug.h>
+ 
+@@ -916,6 +917,23 @@ arm_kva_to_pte(vm_offset_t va)
+ 
+ #endif
+ 
++/* Temporary apollo lockdown diagnostics, checked on xnu-12377.121.6. */
++static bool apollo_lockdown_tracing;
++static void
++apollo_lockdown_value(const char *name, uint64_t value)
++{
++	if (!apollo_lockdown_tracing) {
++		return;
++	}
++	bootlog_stage(name);
++	bootlog_putc('0');
++	bootlog_putc('x');
++	for (int shift = 60; shift >= 0; shift -= 4) {
++		bootlog_putc("0123456789abcdef"[(value >> shift) & 15]);
++	}
++	bootlog_putc('\n');
++}
++
+ #define ARM64_GRANULE_ALLOW_BLOCK (1 << 0)
+ #define ARM64_GRANULE_ALLOW_HINT (1 << 1)
+ 
+@@ -1014,14 +1032,18 @@ arm_vm_page_granular_helper(vm_offset_t start, vm_offset_t _end, vm_offset_t va,
+ 			return;
+ 		}
+ 
++		apollo_lockdown_value("helper: va", va);
+ 		tte2 = arm_kva_to_tte(va);
++		apollo_lockdown_value("helper: tte2", (uintptr_t)tte2);
+ 
+ 		assert(_end >= va);
+ 		tmplate = *tte2;
++		apollo_lockdown_value("helper: entry", tmplate);
+ 
+ 		if (ARM_TTE_TYPE_TABLE == (tmplate & ARM_TTE_TYPE_MASK)) {
+ 			/* pick up the existing page table. */
+ 			ppte = (pt_entry_t *)phystokv((tmplate & ARM_TTE_TABLE_MASK));
++			apollo_lockdown_value("helper: ppte", (uintptr_t)ppte);
+ 		} else {
+ 			// TTE must be reincarnated with page level mappings.
+ 
+@@ -1106,6 +1128,7 @@ arm_vm_page_granular_helper(vm_offset_t start, vm_offset_t _end, vm_offset_t va,
+ 				 */
+ 				assert(!kva_active || (ppte[i] == ARM_PTE_EMPTY) || ((ppte[i] & ARM_PTE_HINT) == (ptmp & ARM_PTE_HINT)));
+ 
++				if ((i & 63) == 0) { apollo_lockdown_value("helper: index", i); }
+ 				update_or_defer_tte(&ppte[i], ptmp, pa, (vm_map_address_t)ppte, granule, deferred_ttep_pair, deferred_tte_pair);
+ 			}
+ 
+@@ -1128,6 +1151,8 @@ arm_vm_page_granular_prot(vm_offset_t start, unsigned long size, pmap_paddr_t pa
+ {
+ 	tt_entry_t *deferred_ttep_pair[2] = {NULL};
+ 	tt_entry_t deferred_tte_pair[2] = {0};
++	apollo_lockdown_value("prot: start", start);
++	apollo_lockdown_value("prot: size", size);
+ 	vm_offset_t _end = start + size;
+ 	vm_offset_t align_start = (start + ARM_TT_L2_OFFMASK) & ~ARM_TT_L2_OFFMASK;
+ 
+@@ -1151,7 +1176,9 @@ arm_vm_page_granular_prot(vm_offset_t start, unsigned long size, pmap_paddr_t pa
+ 			tt_entry_t *tte2;
+ 			tt_entry_t tmplate;
+ 
++			apollo_lockdown_value("block: va", align_start);
+ 			tte2 = arm_kva_to_tte(align_start);
++			apollo_lockdown_value("block: old entry", *tte2);
+ 
+ 			if ((pa >= gPhysBase) && (pa < real_avail_end)) {
+ 				tmplate = (pa & ARM_TTE_BLOCK_L2_MASK) | ARM_TTE_TYPE_BLOCK
+@@ -1166,10 +1193,12 @@ arm_vm_page_granular_prot(vm_offset_t start, unsigned long size, pmap_paddr_t pa
+ 					tmplate = tmplate | ARM_TTE_BLOCK_PNX;
+ 				}
+ 
++				apollo_lockdown_value("block: new entry", tmplate);
+ 				update_or_defer_tte(tte2, tmplate, pa, (vm_map_address_t)tte2 & ~ARM_TT_L2_OFFMASK,
+ 				    granule, deferred_ttep_pair, deferred_tte_pair);
+ 			}
+ 		}
++		apollo_lockdown_value("block: updated", align_start);
+ 		align_start += ARM_TT_L2_SIZE;
+ 	}
+ 
+@@ -1177,6 +1206,7 @@ arm_vm_page_granular_prot(vm_offset_t start, unsigned long size, pmap_paddr_t pa
+ 		arm_vm_page_granular_helper(align_start, _end, _end, pa_offset, pte_prot_APX, pte_prot_XN, granule, guarded, deferred_ttep_pair, deferred_tte_pair);
+ 	}
+ 
++	apollo_lockdown_value("prot: helpers complete", start);
+ 	if (deferred_ttep_pair[0] != NULL) {
+ #if DEBUG || DEVELOPMENT
+ 		/*
+@@ -1666,6 +1696,8 @@ arm_vm_physmap_init(boot_args *args)
+ void
+ arm_vm_prot_finalize(boot_args * args __unused)
+ {
++	apollo_lockdown_tracing = true;
++	bootlog_stage("vm_finalize: entered");
+ 	/*
+ 	 * At this point, we are far enough along in the boot process that it will be
+ 	 * safe to free up all of the memory preceeding the kernel.  It may in fact
+@@ -1682,7 +1714,9 @@ arm_vm_prot_finalize(boot_args * args __unused)
+ 	 * should be immediately followed by XNU's TEXT segment
+ 	 */
+ 
++	bootlog_stage("vm_finalize: free prefix");
+ 	ml_static_mfree(phystokv(gPhysBase), segLOWEST - gVirtBase);
++	bootlog_stage("vm_finalize: free prefix returned");
+ 
+ 	/*
+ 	 * KTRR support means we will be mucking with these pages and trying to
+@@ -1694,15 +1728,27 @@ arm_vm_prot_finalize(boot_args * args __unused)
+ 	}
+ 
+ 	/* tighten permissions on kext read only data and code */
++	bootlog_stage("vm_finalize: protect PRELINKTEXT");
+ 	arm_vm_page_granular_RNX(segPRELINKTEXTB, segSizePRELINKTEXT, ARM64_GRANULE_ALLOW_BLOCK);
++	bootlog_stage("vm_finalize: protect PRELINKTEXT returned");
++	bootlog_stage("vm_finalize: protect PLKDATACONST");
+ 	arm_vm_page_granular_RNX(segPLKDATACONSTB, segSizePLKDATACONST, ARM64_GRANULE_ALLOW_BLOCK);
++	bootlog_stage("vm_finalize: protect PLKDATACONST returned");
+ 
++	bootlog_stage("vm_finalize: allocate boot CPU stack");
+ 	cpu_stack_alloc(&BootCpuData);
++	bootlog_stage("vm_finalize: allocate boot CPU stack returned");
++	bootlog_stage("vm_finalize: replace boot stack");
+ 	arm64_replace_bootstack(&BootCpuData);
++	bootlog_stage("vm_finalize: replace boot stack returned");
++	bootlog_stage("vm_finalize: free BOOTDATA");
+ 	ml_static_mfree(phystokv(segBOOTDATAB - gVirtBase + gPhysBase), segSizeBOOTDATA);
++	bootlog_stage("vm_finalize: free BOOTDATA returned");
+ 
+ #if __ARM_KERNEL_PROTECT__
++	bootlog_stage("vm_finalize: populate EL0 mappings");
+ 	arm_vm_populate_kernel_el0_mappings();
++	bootlog_stage("vm_finalize: populate EL0 mappings returned");
+ #endif /* __ARM_KERNEL_PROTECT__ */
+ 
+ #if XNU_MONITOR
+@@ -1765,10 +1811,14 @@ arm_vm_prot_finalize(boot_args * args __unused)
+ 	 */
+ #endif
+ 
++	bootlog_stage("vm_finalize: protect DATACONST");
+ 	arm_vm_page_granular_RNX(segDATACONSTB, segSizeDATACONST, ARM64_GRANULE_ALLOW_BLOCK);
++	bootlog_stage("vm_finalize: protect DATACONST returned");
+ 
+ 	__builtin_arm_dsb(DSB_ISH);
++	bootlog_stage("vm_finalize: flush TLB");
+ 	flush_mmu_tlb();
++	bootlog_stage("vm_finalize: flush TLB returned");
+ }
+ 
+ /*
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 07143d5..e244a53 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -26,6 +26,7 @@
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
+ 
++#include <arm64/bootlog.h>
+ #include <arm64/machine_machdep.h>
+ #include <arm64/proc_reg.h>
+ #include <arm/machine_cpu.h>
+@@ -558,6 +559,7 @@ static void ml_release_deferred_pages(void);
+ void
+ machine_lockdown(void)
+ {
++	bootlog_stage("lockdown: entered");
+ 
+ #if CONFIG_SPTM
+ 
+@@ -569,8 +571,11 @@ machine_lockdown(void)
+ #else
+ #endif
+ 
++	bootlog_stage("lockdown: arm_vm_prot_finalize");
+ 	arm_vm_prot_finalize(PE_state.bootArgs);
++	bootlog_stage("lockdown: arm_vm_prot_finalize returned");
+ 	ml_release_deferred_pages();
++	bootlog_stage("lockdown: deferred pages released");
+ 
+ #if CONFIG_KERNEL_INTEGRITY
+ #if KERNEL_INTEGRITY_WT
+@@ -645,6 +650,7 @@ machine_lockdown(void)
+ 	}
+ 
+ 	lockdown_done = 1;
++	bootlog_stage("lockdown: completed");
+ }
+ 
+ 

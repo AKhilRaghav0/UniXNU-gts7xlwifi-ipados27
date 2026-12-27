@@ -1,0 +1,86 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index d7ef6db..55948b7 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1359,7 +1359,7 @@ static unsigned int qcom_usb_reboot_state;
+ static void
+ qcom_usb_reboot_worker(void *argument __unused, wait_result_t result __unused)
+ {
+-	processor_t processor = cpu_to_processor(master_cpu);
++	processor_t processor = cpu_to_processor(boot_cpu_id);
+ 	int reboot_result;
+ 
+ 	thread_set_thread_name(current_thread(), "qcom-usb-reboot");
+@@ -1369,7 +1369,7 @@ qcom_usb_reboot_worker(void *argument __unused, wait_result_t result __unused)
+ 	}
+ 	thread_bind(processor);
+ 	thread_block(THREAD_CONTINUE_NULL);
+-	if (cpu_number() != master_cpu) {
++	if (cpu_number() != boot_cpu_id) {
+ 		qcom_usb_debug_control_reboot_failed(-2);
+ 		goto out;
+ 	}
+@@ -1453,25 +1453,25 @@ static void
+ qcom_usb_worker(void *argument __unused, wait_result_t result __unused)
+ {
+ 	struct qcom_usb_debug_status status = {0};
+-	processor_t processor = cpu_to_processor(master_cpu);
++	processor_t processor = cpu_to_processor(boot_cpu_id);
+ 	int control_enabled = 0;
+ 	int control_active = 0;
+ 
+ 	thread_set_thread_name(current_thread(), "qcom-usb-debug");
+ 	/* Bind the way sched_prim.c binds its master-processor threads, then
+-	 * prove the migration happened: master_cpu need not be logical CPU 0.
++	 * prove the migration happened: boot_cpu_id need not be logical CPU 0.
+ 	 * The module serves hardware only from the CPU it captured at init.
+ 	 */
+ 	if (processor == PROCESSOR_NULL) {
+ 		__atomic_store_n(&qcom_usb_worker_state, 3u, __ATOMIC_RELEASE);
+-		kprintf("QCOM USB WORKER master processor missing cpu=%d\n", master_cpu);
++		kprintf("QCOM USB WORKER master processor missing cpu=%d\n", boot_cpu_id);
+ 		goto stopped;
+ 	}
+ 	thread_bind(processor);
+ 	thread_block(THREAD_CONTINUE_NULL);
+-	if (cpu_number() != master_cpu) {
++	if (cpu_number() != boot_cpu_id) {
+ 		__atomic_store_n(&qcom_usb_worker_state, 3u, __ATOMIC_RELEASE);
+-		kprintf("QCOM USB WORKER bind failed cpu=%d master=%d\n", cpu_number(), master_cpu);
++		kprintf("QCOM USB WORKER bind failed cpu=%d master=%d\n", cpu_number(), boot_cpu_id);
+ 		goto stopped;
+ 	}
+ 
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+index c46992a..af26baf 100644
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -1859,9 +1859,6 @@ static ppnum_t delay_above_pnum = PPNUM_MAX;
+  */
+ #define VM_DELAY_PAGE_CHUNK ((1024 * 1024 * 1024) / PAGE_SIZE)
+ 
+-/* gts7xlwifi: pages of a /chosen/t970-dram-holes range (osfmk/arm/pmap/pmap.c), kept in vm_pages but never freed. */
+-extern bool t970_pmap_page_in_hole(ppnum_t pn);
+-
+ /*
+  * Get and initialize the next delayed page.
+  */
+@@ -2601,6 +2598,8 @@ extern void patch_low_glo_vm_page_info(void *, void *, uint32_t);
+ #endif
+ 
+ void vm_page_release_startup(vm_page_t mem);
++/* gts7xlwifi: pages of a /chosen/t970-dram-holes range (osfmk/arm/pmap/pmap.c), kept in vm_pages but never freed. */
++extern bool t970_pmap_page_in_hole(ppnum_t pn);
+ __mockable void
+ pmap_startup(
+ 	vm_offset_t     *startp,
+@@ -3274,9 +3273,6 @@ vm_page_hash_remove_locked(vm_page_packed_t *prev, vm_page_t mem)
+  * If we remove the data dependent locking, we can probably merge this with
+  * @c vm_page_hash_lookup_and_remove_locked as they are very similar code.
+  */
+-/* gts7xlwifi: pages of a /chosen/t970-dram-holes range (osfmk/arm/pmap/pmap.c), kept in vm_pages but never freed. */
+-extern bool t970_pmap_page_in_hole(ppnum_t pn);
+-
+ static vm_page_t
+ vm_page_hash_lookup_data_dependent_locked(
+ 	vm_page_bucket_t       *bucket,

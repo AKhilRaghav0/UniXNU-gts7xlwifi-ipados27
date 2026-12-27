@@ -1,4 +1,68 @@
-# UniXNU-gts7xlwifi
+# UniXNU-gts7xlwifi-ipados27
+
+**iPadOS 27.0.1 (24A446) on the Samsung Galaxy Tab S7+ Wi-Fi** (SM-T970, `gts7xlwifi`, Snapdragon 865+ / SM8250, Adreno 650),
+as a [UniXNU](https://unixnu.com/) device repository.
+
+> **Experimental. Not for daily use.** The tablet can restart by itself after a few minutes. Source code only: no IPSW, no Apple,
+> Qualcomm or Samsung binaries, no ready-made image. Installing erases `userdata` and can leave the tablet unable to boot. At your own risk.
+
+This is a fork, with its history, of [rui12366B/UniXNU-gts7xlwifi](https://github.com/rui12366B/UniXNU-gts7xlwifi), the iPadOS 17.7.11
+port for this tablet. For the more complete system on this hardware, start there.
+
+## iPadOS 27.0.1 status (2026-12-27, kernel44)
+
+"Works" means seen on one real SM-T970, not only in QEMU.
+
+| Area | State |
+| --- | --- |
+| Boot to Home Screen, built-in apps | Works |
+| Touch | Works |
+| Display | Works; direct DPU scanout. Boot logo is stretched, Home Screen customisation is shifted |
+| GPU | Works (Adreno 650, metal2vulkan and Turnip). Not smooth everywhere |
+| Brightness | Works |
+| CPU | 8 cores, EPSS frequency scaling; gets hot (about 70 C seen) |
+| Wi-Fi | Interface comes up; joining networks on 27 is not confirmed yet |
+| Sound | Driver chain comes up; playback on 27 is not confirmed yet |
+| Bluetooth | Controller starts; `bluetoothd` crashes |
+| Wallpaper | Black |
+| Rotation, camera | Not on 27 |
+| Apple Account, App Store, iCloud, AirDrop, Handoff | Not shown to work |
+
+### Known problem: sudden restart
+
+In three logged runs the whole system went silent for 6.5 to 7.6 seconds, then the firmware reset the tablet with a fatal NoC error.
+No panic was logged. The cause is not proven. One suspect is UBWC, which the iPadOS 17 menu turns off (`tu-debug=noubwc`) and the
+27 menu did not. Reports from other SM8250 devices are welcome.
+
+## What is different from the 17.7.11 port
+
+- `configs/gts7xlwifi_ipados27_defconfig`: set `CONFIG_XNU_OWNER_DATA_VOLUME_UUID` to your own Data volume.
+- `patches/xnu-12377/`: kernel patches for xnu-12377.121.6. `scripts/nopac-kernel.py` rewrites the arm64e kernel for a CPU without PAC.
+- `scripts/*27*`: builds of the display, audio and Wi-Fi parts against 24A446.
+- `package/display27`, `package/touch27`, `drivers/GopFramebuffer27`: 27 versions of display and touch.
+- `docs/host-patches/qca-bluetooth`: change to [UniXNU/QcaBluetooth](https://github.com/UniXNU/QcaBluetooth) at `a474093`.
+  Wi-Fi uses [UniXNU/Ath12kWifi](https://github.com/UniXNU/Ath12kWifi) at `61c3fac`, unchanged.
+- `docs/menu/unixnu-ipados27.toml`: boot menu. The "start fresh" entry erases the iPadOS 27 data.
+- `tools/ipados27/`: my build and QEMU scripts, as they are. Replace `/path/to/ipados-tab`.
+
+You need your own IPSW and your own tablet's firmware (`proprietary-files.txt`). The build is not reproducible from a clean
+checkout yet: the AdrenoMetal changes for 27 are not included, and the four root policy files (`scripts/policies/.../*.bin`)
+must come from your IPSW.
+
+No DRM bypass, no signature-check removal for apps, no fake device identity.
+
+## Credits for the 27 work
+
+[Pistachio-Project/UniXNU-apollo](https://github.com/Pistachio-Project/UniXNU-apollo) (`patches/xnu-12377/apollo`, no-PAC method, touch),
+[UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng) (iPadOS 27 display and storage builds, Wi-Fi formats, Bluetooth),
+[UniXNU/XnuPrelink](https://github.com/UniXNU/XnuPrelink), and everyone in the original credits below. Each part keeps its own licence.
+Written with the help of Claude Code.
+
+Not affiliated with Apple, Samsung or Qualcomm.
+
+---
+
+# Original README: iPadOS 17.7.11
 
 iPadOS 17.7.11 (21H461) on the **Samsung Galaxy Tab S7+ Wi-Fi (SM-T970, gts7xlwifi, Qualcomm SM8250 / Adreno 650)**, as a
 [UniXNU](https://unixnu.com/) device repository. 中文说明见下方。

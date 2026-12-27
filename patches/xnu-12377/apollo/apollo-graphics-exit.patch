@@ -1,0 +1,179 @@
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1650,6 +1650,37 @@
+ 	int error = 0;
+ 	bool proc_exiting = false;
+ 
++	/* Opt-in Apollo graphics exits, xnu-12377.121.6: observe only. */
++	bool is_ma = !strcmp(p->p_name, "mobileactivationd");
++	if (proc_getpid(p) == 1 || !strcmp(p->p_name, "SpringBoard") || !strcmp(p->p_name, "backboardd") ||
++	    !strcmp(p->p_name, "runningboardd") || !strcmp(p->p_name, "watchdogd") || !strcmp(p->p_name, "chronod") ||
++	    !strcmp(p->p_name, "pfd") || is_ma) {
++		int trace = 0;
++		if (PE_parse_boot_argn("apollo-graphics-exit", &trace, sizeof(trace)) && trace == 1) {
++			extern void bootlog_stage(const char *);
++			static unsigned reports, ma_reports;
++			unsigned prev = is_ma ? __atomic_fetch_add(&ma_reports, 1, __ATOMIC_RELAXED)
++			                      : __atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED);
++			if (prev < (is_ma ? 4U : 64U)) {
++				char line[192];
++				snprintf(line, sizeof(line), "Apollo graphics exit: %s[%d] wait=0x%x reason=%u/0x%llx",
++				    p->p_name, proc_getpid(p), rv, exit_reason ? exit_reason->osr_namespace : 0,
++				    exit_reason ? exit_reason->osr_code : 0ULL);
++				bootlog_stage(line);
++				const char *description = exit_reason ? exit_reason_get_string_desc(exit_reason) : NULL;
++				if (!description) description = "<none>";
++				size_t length = strnlen(description, 640);
++				for (size_t offset = 0; offset < length; offset += 160) {
++					snprintf(line, sizeof(line), "Apollo exit description[%u]: %.*s", (unsigned)offset,
++					    (int)((length - offset) < 160 ? length - offset : 160), description + offset);
++					for (size_t i = 0; line[i]; ++i)
++						if ((unsigned char)line[i] < 32 || (unsigned char)line[i] > 126) line[i] = ' ';
++					bootlog_stage(line);
++				}
++			}
++		}
++	}
++
+ 	/* log-bluetooth=2: why a native Bluetooth daemon left. */
+ 	if (!strcmp(p->p_comm, "bluetoothd") || !strcmp(p->p_comm, "BlueTool")) {
+ 		uint32_t bluetooth_log = 0;
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -935,6 +935,136 @@
+ 
+ 	assert(codeCnt > 0);
+ 	if (__improbable(sheng_user_fault_hook != NULL)) sheng_user_fault_hook(exception, code, codeCnt);
++#if defined(MACH_BSD) && defined(__arm64__)
++	/* Retain bounded faults in Apollo ramoops; printf output is not that ring. */
++	if (get_bsdtask_info(task)) {
++		const char *name = proc_best_name(get_bsdtask_info(task));
++		int enabled = 0;
++		bool is_ma = !strcmp(name, "mobileactivationd");
++		if ((proc_pid(get_bsdtask_info(task)) == 1 || !strcmp(name, "SpringBoard") ||
++		    !strcmp(name, "backboardd") || !strcmp(name, "chronod") || !strcmp(name, "pfd") || is_ma) &&
++		    PE_parse_boot_argn("apollo-graphics-exit", &enabled, sizeof(enabled)) && enabled == 1) {
++			extern void bootlog_stage(const char *);
++			static unsigned reports, ma_reports;
++			unsigned prev = is_ma ? __atomic_fetch_add(&ma_reports, 1, __ATOMIC_RELAXED)
++			                      : __atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED);
++			if (prev < (is_ma ? 4U : 64U)) {
++				char line[256];
++				snprintf(line, sizeof(line), "Apollo user fault: %s[%d] type=%d code=0x%llx/0x%llx",
++				    name, proc_pid(get_bsdtask_info(task)), exception,
++				    (unsigned long long)code[0], codeCnt > 1 ? (unsigned long long)code[1] : 0ULL);
++				bootlog_stage(line);
++				arm_saved_state_t *ss = find_user_regs(thread);
++				if (ss) {
++					snprintf(line, sizeof(line), "Apollo user fault: pc=0x%llx lr=0x%llx far=0x%llx esr=0x%x",
++					    get_saved_state_pc(ss), get_saved_state_lr(ss), get_saved_state_far(ss), get_saved_state_esr(ss));
++					bootlog_stage(line);
++					if (!is_ma && exception != EXC_BREAKPOINT) {
++						vm_map_t umap = get_task_map(task);
++						uint64_t pc = get_saved_state_pc(ss) & 0x00007fffffffffffULL;
++						if (umap && pc >= 0x10000ULL && !(pc & 3)) {
++							uint32_t insn = 0;
++							kern_return_t rkr = vm_map_read_user(umap, (vm_map_offset_ut)pc, &insn, sizeof(insn));
++							if (rkr == KERN_SUCCESS) {
++								uint64_t img_base = 0;
++								uint64_t page = pc & ~0xfffULL;
++								uint8_t uuid[16] = {};
++								bool has_uuid = false;
++								for (unsigned p = 0; p < 1024 && page >= 0x10000ULL; ++p, page -= 0x1000ULL) {
++									uint32_t hdr[8] = {};
++									if (vm_map_read_user(umap, (vm_map_offset_ut)page, hdr, sizeof(hdr)) != KERN_SUCCESS) break;
++									if (hdr[0] == 0xfeedfacfU && hdr[1] == 0x0100000cU) {
++										img_base = page;
++										uint32_t ncmds = hdr[4] < 64U ? hdr[4] : 64U;
++										uint32_t off = 32U;
++										for (uint32_t c = 0; c < ncmds && off <= 4096U - 8U; ++c) {
++											uint32_t lc[6] = {};
++											if (vm_map_read_user(umap, (vm_map_offset_ut)(page + off), lc, 8U) != KERN_SUCCESS) break;
++											if (lc[1] < 8U || lc[1] > 4096U - off) break;
++											if (lc[0] == 0x1bU && lc[1] >= 24U) {
++												if (vm_map_read_user(umap, (vm_map_offset_ut)(page + off), lc, 24U) == KERN_SUCCESS) {
++													memcpy(uuid, &lc[2], 16);
++													has_uuid = true;
++												}
++												break;
++											}
++											off += lc[1];
++										}
++										break;
++									}
++								}
++								if (has_uuid) {
++									snprintf(line, sizeof(line),
++									    "Apollo user insn: pc=0x%llx insn=0x%08x img=0x%llx off=0x%llx uuid=%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
++									    (unsigned long long)pc, insn, (unsigned long long)img_base,
++									    (unsigned long long)(img_base ? pc - img_base : 0ULL),
++									    uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], uuid[5], uuid[6], uuid[7],
++									    uuid[8], uuid[9], uuid[10], uuid[11], uuid[12], uuid[13], uuid[14], uuid[15]);
++								} else {
++									snprintf(line, sizeof(line),
++									    "Apollo user insn: pc=0x%llx insn=0x%08x img=0x%llx off=0x%llx",
++									    (unsigned long long)pc, insn, (unsigned long long)img_base,
++									    (unsigned long long)(img_base ? pc - img_base : 0ULL));
++								}
++								bootlog_stage(line);
++							} else {
++								snprintf(line, sizeof(line), "Apollo user insn: pc=0x%llx read_err=0x%x",
++								    (unsigned long long)pc, rkr);
++								bootlog_stage(line);
++							}
++						}
++					}
++					if (is_ma && exception == EXC_BREAKPOINT) {
++						snprintf(line, sizeof(line), "Apollo MA regs: x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx fp=0x%llx sp=0x%llx",
++						    (unsigned long long)get_saved_state_reg(ss, 0),
++						    (unsigned long long)get_saved_state_reg(ss, 1),
++						    (unsigned long long)get_saved_state_reg(ss, 2),
++						    (unsigned long long)get_saved_state_reg(ss, 3),
++						    (unsigned long long)get_saved_state_fp(ss),
++						    (unsigned long long)get_saved_state_sp(ss));
++						bootlog_stage(line);
++						vm_map_t umap = get_task_map(task);
++						if (umap) {
++							for (unsigned r = 0; r < 2; ++r) {
++								uint64_t addr = get_saved_state_reg(ss, r) & 0x00007fffffffffffULL;
++								if (addr > 0x100000000ULL) {
++									char msg[128];
++									if (vm_map_read_user(umap, (vm_map_offset_ut)addr, msg, sizeof(msg) - 1) == KERN_SUCCESS) {
++										msg[sizeof(msg) - 1] = 0;
++										size_t len = strnlen(msg, sizeof(msg) - 1);
++										if (len >= 4) {
++											bool ok = true;
++											for (size_t k = 0; k < len; ++k) {
++												unsigned char ch = (unsigned char)msg[k];
++												if (ch < 32 || ch > 126) { ok = false; break; }
++											}
++											if (ok) {
++												snprintf(line, sizeof(line), "Apollo MA x%u str: %s", r, msg);
++												bootlog_stage(line);
++											}
++										}
++									}
++								}
++							}
++							uint64_t fp = get_saved_state_fp(ss) & 0x00007fffffffffffULL;
++							for (unsigned f = 0; f < 12 && fp && !(fp & 7); ++f) {
++								uint64_t frame[2] = {};
++								if (vm_map_read_user(umap, (vm_map_offset_ut)fp, frame, sizeof(frame)) != KERN_SUCCESS) break;
++								uint64_t next = frame[0] & 0x00007fffffffffffULL;
++								uint64_t ret = frame[1] & 0x00007fffffffffffULL;
++								snprintf(line, sizeof(line), "Apollo MA frame #%u: pc=0x%llx fp=0x%llx", f,
++								    (unsigned long long)ret, (unsigned long long)next);
++								bootlog_stage(line);
++								if (next <= fp) break;
++								fp = next;
++							}
++						}
++					}
++				}
++			}
++		}
++	}
++#endif
+ 
+ 	if (VM_MAP_PAGE_SIZE(task->map) < PAGE_SIZE) {
+ 		DEBUG4K_EXC("thread %p task %p map %p exception %d codes 0x%llx 0x%llx\n",

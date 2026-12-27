@@ -9,7 +9,8 @@
  * A recursive/competing producer returns immediately and counts lost bytes.
  * Preserve oldest bytes: an unavailable host must not overwrite early panic
  * or startup evidence. Finite capacity is reported, never called lossless. */
-#define SOC_USB_LOG_BUFFER_BYTES (4u * 1024u * 1024u)
+/* iPadOS 27: 4 MiB does not fit, the native __DATA shares 1.9 MiB of the original fileset. */
+#define SOC_USB_LOG_BUFFER_BYTES (64u * 1024u)
 #define SOC_USB_LOG_WRITE_BUDGET 16384u
 #define SOC_USB_LOG_DRAIN_BUDGET 4096u
 struct soc_usb_buffer {

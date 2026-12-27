@@ -29,7 +29,9 @@ static const char lite_jobs[]=
  // Crash or respawn loops seen on hardware (int-176): fairplayd.A2 is KeepAlive and exits at once (22 launches in 6 minutes), passd crashes,
  // obliteration is a data-wipe daemon with nothing to do here. iconservicesagent also dies in CI::GLContext::init, but disabling it leaves
  // the icons missing (seen on hardware), so it stays enabled.
- "com.apple.fairplayd.A2,com.apple.passd,com.apple.mobile.obliteration";
+  "com.apple.fairplayd.A2,com.apple.passd,com.apple.mobile.obliteration,"
+ // run6 (kernel38, 10 minutes): aonsensed (always-on sensors, absent here) was launched 52 times and fskitd 49 times, with a crash report each.
+ "com.apple.aonsensed,com.apple.filesystems.fskitd";
 static char policy[2048],jobs[200];
 volatile int sheng_watchdog_policy_status=-1;
 
@@ -134,13 +136,13 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  // "Updating device orientation from CoreMotion") runs in locationd, which reads the accelerometer service (package/T970Sensors.cpp).
  unsigned sensors=0;PE_parse_boot_argn("t970-sensors",&sensors,sizeof(sensors));
  static const char keep_locationd[]="com.apple.locationd,";
- // gts7xlwifi t970-bt bit 256 (package/T970Bluetooth.cpp serve mode): the controller is served over UART.SK, so bluetoothd runs
+ // gts7xlwifi t970-bt bit 1 (package/T970Bluetooth.cpp; iPadOS 17's driver used bit 256): the controller is served, so bluetoothd runs
  // (as UniXNU-sheng 773b232 did for its board). Without that bit there is no controller and the job stays disabled.
  unsigned bluetooth=0;PE_parse_boot_argn("t970-bt",&bluetooth,sizeof(bluetooth));
  static const char keep_bluetoothd[]="com.apple.bluetoothd,";
  if(lite)for(const char *c=lite_jobs;*c;) {
   if((sensors&64) && !strncmp(c,keep_locationd,sizeof(keep_locationd)-1)){c+=sizeof(keep_locationd)-1;continue;}
-  if((bluetooth&257)==257 && !strncmp(c,keep_bluetoothd,sizeof(keep_bluetoothd)-1)){c+=sizeof(keep_bluetoothd)-1;continue;}
+  if((bluetooth&1) && !strncmp(c,keep_bluetoothd,sizeof(keep_bluetoothd)-1)){c+=sizeof(keep_bluetoothd)-1;continue;}
   if((error=append_job(&c)))return error;
  }
  for(const char *c=jobs;*c;) {if((error=append_job(&c)))return error;}

@@ -1,0 +1,148 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6972,6 +6972,31 @@
+ 		imgp->ip_envc++;
+ 	}
+ 
++	/* apollo-ui-trace=1: libsystem_trace also writes the messages of these processes to stderr, which unix_syscall logs. */
++	int apollo_ui_trace = 0;
++	const char *apollo_leaf = imgp->ip_vp ? vnode_getname(imgp->ip_vp) : NULL;
++	extern int apollo_log_source(const char *);
++	if (apollo_leaf && apollo_log_source(apollo_leaf) >= 0 &&
++	    PE_parse_boot_argn("apollo-ui-trace", &apollo_ui_trace, sizeof(apollo_ui_trace)) && apollo_ui_trace == 1) {
++		static const char *const extra[] = { "ACTIVITY_LOG_STDERR=1", "OS_ACTIVITY_TOOLS_PRIVACY=1", "OS_ACTIVITY_MODE=info" };
++		for (unsigned i = 0; i < 3 && !error; ++i) {
++			error = exec_add_user_string(imgp, CAST_USER_ADDR_T(extra[i]), UIO_SYSSPACE, TRUE);
++			if (!error && imgp->ip_argspace < new_ptr_size) {
++				error = E2BIG;
++			}
++			if (!error) {
++				imgp->ip_argspace -= new_ptr_size;
++				imgp->ip_envc++;
++			}
++		}
++	}
++	if (apollo_leaf) {
++		vnode_putname(apollo_leaf);
++	}
++	if (error) {
++		goto bad;
++	}
++
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+ 		error = E2BIG;
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -79,6 +79,87 @@
+ extern int mach_trap_count;
+ #endif
+ 
++/* The processes whose messages apollo-ui-trace=1 logs: the UI, the setup assistant and the network. */
++int apollo_log_source(const char *name);
++int
++apollo_log_source(const char *name)
++{
++	static const char *const names[] = { "SpringBoard", "Setup", "configd", "wifid" };
++	for (int i = 0; i < 4; ++i) {
++		if (!strcmp(name, names[i])) {
++			return i;
++		}
++	}
++	return -1;
++}
++
++static bool
++apollo_ui_trace_on(void)
++{
++	int on = 0;
++	return PE_parse_boot_argn("apollo-ui-trace", &on, sizeof(on)) && on == 1;
++}
++
++/* AMFI call 90 is amfi_check_dyld_policy_self {flags, result pointer}. libsystem_trace mirrors to stderr only when
++ * the result allows development variables (bit 8). Diagnostic boots and logged processes only. */
++static __attribute__((noinline)) void
++apollo_sb_allow_stderr(user_addr_t argument)
++{
++	uint64_t words[2], policy;
++	if (!apollo_ui_trace_on() || copyin(argument, words, sizeof(words)) ||
++	    copyin((user_addr_t)words[1], &policy, sizeof(policy))) {
++		return;
++	}
++	policy |= 0x100;
++	(void)copyout(&policy, (user_addr_t)words[1], sizeof(policy));
++}
++
++/* Copy a mirrored message to the boot log: at most 4000 of each process, SpringBoard's only on these topics. */
++static __attribute__((noinline)) void
++apollo_sb_message(int source, user_addr_t vector, uint64_t count)
++{
++	static const char *const topics[] = { "etup", "uddy", "nlock", "aunch", "ransition", "oversheet", "over sheet",
++		                              "igrat", "asscode", "ricked", "ibrary", "iltered", "nstalled" };
++	static const char *const noise[] = { "xtension point", "xtensionPoint", "activating connection", "fast-path", "MobileGestalt", "[ModuleSettings]", "[IdleTimer]", "[monitor]", "[DataProviderFactory]", "[Settings]", "MCM", "[query]", "nw_", "[C1", "[C2", "WiFiManager", "WFClient", "[EventDelivery]", "[InterfaceStyle]", "[SceneExtension]" };
++	static unsigned lines[4];
++	struct { uint64_t base, len; } parts[4];
++	char text[768], line[224];
++	size_t used = 0;
++	bool wanted = source != 0;
++	extern void bootlog_stage(const char *);
++	if (count == 0 || count > 4 || lines[source] >= 4000 || !apollo_ui_trace_on() ||
++	    copyin(vector, parts, count * sizeof(parts[0]))) {
++		return;
++	}
++	for (uint64_t i = 0; i < count && used < sizeof(text) - 1; ++i) {
++		size_t take = (size_t)MIN(parts[i].len, sizeof(text) - 1 - used);
++		if (take && copyin((user_addr_t)parts[i].base, text + used, take)) {
++			return;
++		}
++		used += take;
++	}
++	for (size_t i = 0; i < used; ++i) {
++		if ((unsigned char)text[i] < 32 || (unsigned char)text[i] > 126) {
++			text[i] = ' ';
++		}
++	}
++	text[used] = 0;
++	for (unsigned i = 0; i < sizeof(topics) / sizeof(topics[0]) && !wanted; ++i) {
++		wanted = strnstr(text, topics[i], used) != NULL;
++	}
++	for (unsigned i = 0; i < sizeof(noise) / sizeof(noise[0]) && wanted; ++i) {
++		wanted = strnstr(text, noise[i], used) == NULL;
++	}
++	if (!wanted || os_atomic_inc_orig(&lines[source], relaxed) >= 4000) {
++		return;
++	}
++	/* the first 32 bytes are the date and time */
++	for (size_t at = used > 32 ? 32 : 0, first = at; at < used; at += 190) {
++		snprintf(line, sizeof(line), "Apollo SB%s %.190s", at > first ? "+" : ":", text + at);
++		bootlog_stage(line);
++	}
++}
++
+ /*
+  * Function:	unix_syscall
+  *
+@@ -130,6 +211,13 @@
+ 			}
+ 		}
+ 	}
++	int apollo_source = apollo_log_source(proc->p_name);
++	user_addr_t apollo_policy = 0;
++	if (apollo_source >= 0 && (code == 121 || code == 412) && get_saved_state_reg(state, 0) == 2) {
++		apollo_sb_message(apollo_source, get_saved_state_reg(state, 1), get_saved_state_reg(state, 2));
++	} else if (apollo_source >= 0 && code == 381 && get_saved_state_reg(state, 1) == 90) {
++		apollo_policy = get_saved_state_reg(state, 2);
++	}
+ 	apollo_ma_role = !strcmp(proc->p_name, "mobileactivationd") ? 0 : (!strcmp(proc->p_name, "securityd") ? 1 : -1);
+ 	if (apollo_ma_role >= 0) {
+ 		extern int apollo_ma_syscall_prepare(unsigned, int, int);
+@@ -268,6 +356,9 @@
+ 	AUDIT_SYSCALL_ENTER(code, proc, uthread);
+ 	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
+ 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
++	if (apollo_policy && !error) {
++		apollo_sb_allow_stderr(apollo_policy);
++	}
+ 	if (apollo_trace_this_call) {
+ 		extern void apollo_exec_syscall_return(unsigned, int, int, int);
+ 		apollo_exec_syscall_return(code, error, uthread->uu_rval[0], proc_getpid(proc));

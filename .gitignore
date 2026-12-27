@@ -9,3 +9,8 @@ __pycache__/
 /package/GpuFirmwareA650.c
 # Upstream git metadata of vendored drivers and kits, kept locally
 /.upstream-git/
+
+# Taken from your own IPSW, never committed
+/scripts/policies/**/*.bin
+*.bak
+*.bak-*

@@ -1,0 +1,51 @@
+version = 1
+[boot]
+timeout = 10
+default = "xnu"
+[kits]
+autoload = false
+[[entry]]
+id = "xnu"
+title = "iPadOS 17"
+type = "xnu"
+path = "Payloads/kernel.macho"
+initrd = "Payloads/scratch-data.img"
+args = "kt_fixed_zones=120 smp=1 armcpu-spi-ipi=1 armcpu-spi-ipi-base=544 armcpu-self-ipi=1 boot-progress=3 pmgr=2 native-ufs-root=1 native-ufs-stream=0xe0 native-ufs-stream2=0x4e0 t970-dram-end=0x200000000 panic_on_crash_disabled=1 offline-mobile-graphics-load=1 offline-legacy-pm=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-validate=1 offline-legacy-phase=4 offline-legacy-transfer=1 offline-legacy-cpu-present=1 t970-qud-resume=1 t970-qud-retry=1 vsync=60 lite=1 disable-jobs=com.apple.liveactivitiesd,com.apple.cryptexd,com.apple.routined disable-watchdogd=1 aks=1 offline-hid-input=1 offline-key-events=1 alioth-bt=1 log=1 log-period-ms=50 t970-pon-reason=1 cpufreq=3 cpufreq-cap=2000 qcom-usb-debug=1 qcom-usb-ctl=1 t970-fb-wc=1 pipa-gpu=12 gpu-addon=1 fb-gpu=1 native-touch=1 touch-hid=1 t970-touch-xform=5 dpu-scanout=2 wallpaper-freeze=1 t970-battery=1 t970-wifi=6 t970-wifi-svc=5 no-lc=1 t970-bo-safe=2 tu-debug=noubwc gpu-ycbcr-planes=0 t970-pen=23 t970-adsp=2 t970-audio=32"
+[[entry]]
+id = "ios27"
+title = "iPadOS 27"
+type = "xnu"
+path = "Payloads27/kernel.macho"
+initrd = "Payloads27/scratch-data.img"
+args = "debug=0x14e use_contiguous_hint=0 sched_preemption_disable_debug_mode=0 timeouts_are_fatal=0 data-persist=2 smp=1 armcpu-spi-ipi=1 armcpu-spi-ipi-base=544 armcpu-self-ipi=1 native-source-storage=1 native-ufs-root=1 native-ufs-stream=0xe0 native-ufs-stream2=0x4e0 t970-dram-end=0x200000000 t970-qud-resume=1 t970-qud-retry=1 qcom-usb-debug=1 qcom-usb-ctl=1 offline-mobile-graphics-load=1 offline-legacy-pm=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-validate=1 offline-legacy-phase=4 offline-legacy-transfer=1 offline-legacy-cpu-present=1 vsync=60 dpu-scanout=2 owner-staged-apps=1 pipa-gpu=12 gpu-addon=1 fb-gpu=1 native-touch=1 t970-touch-xform=5 t970-board=1 t970-battery=1 cpufreq=4 cpufreq-cap=2850 aks=1 aks-sls=3 panic_on_crash_disabled=1 log=1 log-period-ms=1000 lite=1 disable-watchdogd=1 disable-jobs=com.apple.liveactivitiesd,com.apple.cryptexd,com.apple.routined t970-pon-reason=1 t970-adsp=2 t970-audio=32 t970-wifi=6 t970-wifi-svc=1 t970-bt=1"
+[[entry]]
+id = "ios27new"
+title = "iPadOS 27 (start fresh)"
+type = "xnu"
+path = "Payloads27/kernel.macho"
+initrd = "Payloads27/scratch-data.img"
+args = "data-reset=1 debug=0x14e use_contiguous_hint=0 sched_preemption_disable_debug_mode=0 timeouts_are_fatal=0 data-persist=2 smp=1 armcpu-spi-ipi=1 armcpu-spi-ipi-base=544 armcpu-self-ipi=1 native-source-storage=1 native-ufs-root=1 native-ufs-stream=0xe0 native-ufs-stream2=0x4e0 t970-dram-end=0x200000000 t970-qud-resume=1 t970-qud-retry=1 qcom-usb-debug=1 qcom-usb-ctl=1 offline-mobile-graphics-load=1 offline-legacy-pm=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-validate=1 offline-legacy-phase=4 offline-legacy-transfer=1 offline-legacy-cpu-present=1 vsync=60 dpu-scanout=2 owner-staged-apps=1 pipa-gpu=12 gpu-addon=1 fb-gpu=1 native-touch=1 t970-touch-xform=5 t970-board=1 t970-battery=1 cpufreq=4 cpufreq-cap=2850 aks=1 aks-sls=3 panic_on_crash_disabled=1 log=1 log-period-ms=1000 lite=1 disable-watchdogd=1 disable-jobs=com.apple.liveactivitiesd,com.apple.cryptexd,com.apple.routined t970-pon-reason=1 t970-adsp=2 t970-audio=32 t970-wifi=6 t970-bt=1 t970-wifi-svc=1"
+[[entry]]
+id = "ios27copy"
+title = "iPadOS 27 (old display path)"
+type = "xnu"
+path = "Payloads27/kernel.macho"
+initrd = "Payloads27/scratch-data.img"
+args = "t970-vmm-all=1 debug=0x14e use_contiguous_hint=0 sched_preemption_disable_debug_mode=0 timeouts_are_fatal=0 data-persist=2 smp=1 armcpu-spi-ipi=1 armcpu-spi-ipi-base=544 armcpu-self-ipi=1 native-source-storage=1 native-ufs-root=1 native-ufs-stream=0xe0 native-ufs-stream2=0x4e0 t970-dram-end=0x200000000 t970-qud-resume=1 t970-qud-retry=1 qcom-usb-debug=1 qcom-usb-ctl=1 offline-mobile-graphics-load=1 offline-legacy-pm=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-validate=1 offline-legacy-phase=4 offline-legacy-transfer=1 offline-legacy-cpu-present=1 vsync=60 pipa-gpu=12 gpu-addon=1 fb-gpu=1 native-touch=1 t970-touch-xform=5 t970-board=1 t970-battery=1 cpufreq=3 cpufreq-cap=2000 aks=1 aks-sls=3 panic_on_crash_disabled=1 log=1 log-period-ms=1000 lite=1 disable-watchdogd=1 disable-jobs=com.apple.liveactivitiesd,com.apple.cryptexd,com.apple.routined t970-pon-reason=1 t970-adsp=2 t970-audio=32 t970-wifi=6 t970-wifi-svc=1 t970-bt=1 owner-staged-apps=1 gpu-coherent=0"
+[[entry]]
+id = "ios27text"
+title = "iPadOS 27 (text log, no graphics)"
+type = "xnu"
+path = "Payloads27/kernel.macho"
+initrd = "Payloads27/scratch-data.img"
+args = "-v debug=0x14e use_contiguous_hint=0 sched_preemption_disable_debug_mode=0 timeouts_are_fatal=0 data-persist=2 smp=1 armcpu-spi-ipi=1 armcpu-spi-ipi-base=544 armcpu-self-ipi=1 armcpu-diagnostics=1 native-source-storage=1 native-ufs-root=1 native-ufs-stream=0xe0 native-ufs-stream2=0x4e0 native-ufs-diagnostics=1 t970-dram-end=0x200000000 t970-qud-resume=1 t970-qud-retry=1 qcom-usb-debug=1 qcom-usb-ctl=1 aks=1 aks-sls=3 log=1 log-period-ms=1000 t970-pon-reason=1 lite=1 disable-watchdogd=1 disable-jobs=com.apple.liveactivitiesd,com.apple.cryptexd,com.apple.routined panic_on_crash_disabled=1"
+[[entry]]
+id = "reset"
+title = "Restart"
+type = "action"
+action = "reset"
+[[entry]]
+id = "shutdown"
+title = "Power off"
+type = "action"
+action = "shutdown"
