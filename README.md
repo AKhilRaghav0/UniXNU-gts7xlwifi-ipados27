@@ -6,6 +6,9 @@ as a [UniXNU](https://unixnu.com/) device repository.
 > **Experimental. Not for daily use.** The tablet can restart by itself after a few minutes. Source code only: no IPSW, no Apple,
 > Qualcomm or Samsung binaries, no ready-made image. Installing erases `userdata` and can leave the tablet unable to boot. At your own risk.
 
+> **Paused (2026-12-27).** I am going back to Linux on this tablet. The code stays here for anyone with a Galaxy Tab S7+ or another
+> Snapdragon 865 / 865+ / 870 device who wants to continue. Forks are welcome.
+
 This is a fork, with its history, of [rui12366B/UniXNU-gts7xlwifi](https://github.com/rui12366B/UniXNU-gts7xlwifi), the iPadOS 17.7.11
 port for this tablet. For the more complete system on this hardware, start there.
 
