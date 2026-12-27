@@ -49,7 +49,7 @@ You need your own IPSW and your own tablet's firmware (`proprietary-files.txt`).
 checkout yet: the AdrenoMetal changes for 27 are not included, and the four root policy files (`scripts/policies/.../*.bin`)
 must come from your IPSW.
 
-No DRM bypass, no signature-check removal for apps, no fake device identity.
+No DRM bypass, no AppSync, no fake device identity.
 
 ## Credits for the 27 work
 
